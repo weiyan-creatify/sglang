@@ -254,6 +254,7 @@ def hf_to_custom_state_dict(
     ) = None,
     *,
     strict: bool = False,
+    cast: Callable[[str, torch.Tensor], torch.Tensor] | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, tuple[str, Any, Any]]]:
     """
     Converts a Hugging Face parameter state dictionary to a custom parameter state dictionary.
@@ -261,6 +262,7 @@ def hf_to_custom_state_dict(
     Args:
         hf_param_sd (Dict[str, torch.Tensor]): The Hugging Face parameter state dictionary
         param_names_mapping (Callable[[str], tuple[str, Any, Any]]): A function that maps parameter names from source to target format
+        cast (Optional[Callable[[str, torch.Tensor], torch.Tensor]]): Applied to each tensor under its target name as it is read
 
     Returns:
         custom_param_sd (Dict[str, torch.Tensor]): The custom formatted parameter state dict
@@ -286,6 +288,8 @@ def hf_to_custom_state_dict(
             num_params_to_merge = None
         if target_param_name == "" or target_param_name is None:  # type: ignore[comparison-overlap]
             continue
+        if cast is not None:
+            full_tensor = cast(target_param_name, full_tensor)
         reverse_param_names_mapping[target_param_name] = (
             source_param_name,
             merge_index,
