@@ -2232,6 +2232,11 @@ class Envs:
     # Mint capture's measured footprint as one span so the graph pool is carved
     # out of a single contiguous region instead of grown segment by segment.
     SGLANG_ENABLE_GRAPH_POOL_PRECARVE = EnvBool(False)
+    # Startup CUDA graph batch-size / prefill-token ceiling for progressive
+    # capture: at startup only capture a core ladder up to this size so the
+    # server becomes ready quickly, then capture remaining shapes one per idle
+    # scheduler tick. Set to 0 to capture all shapes synchronously at startup.
+    SGLANG_CUDA_GRAPH_STARTUP_MAX_BS = EnvInt(32)
     # Eager forward wraps the ForwardBatch's own tensors instead of copying them
     # into the CUDA graph buffer registry (no per-iter device-to-device copy).
     SGLANG_EAGER_INPUT_NO_COPY = EnvBool(False)

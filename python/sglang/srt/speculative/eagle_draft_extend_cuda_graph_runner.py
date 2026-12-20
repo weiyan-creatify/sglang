@@ -438,7 +438,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 ),
             )
             if self.disable_padding
-            else cuda_graph_bs <= self.max_bs
+            else self._can_pad_to_captured_bs(cuda_graph_bs)
         )
 
         if self.require_mlp_sync:
@@ -495,6 +495,23 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 )
             ),
         )
+
+    def _reset_buffers_for_capture(self) -> None:
+        super()._reset_buffers_for_capture()
+        self.buffers.extend_seq_lens.fill_(self.captured_req_width)
+        self.extend_seq_lens_cpu[:] = [self.captured_req_width] * self.max_bs
+        self.buffers.num_correct_drafts.fill_(self.captured_req_width)
+        self.buffers.num_accept_tokens.fill_(self.captured_req_width)
+        self.buffers.select_index.copy_(
+            torch.arange(self.max_bs, dtype=torch.int64, device=self.device)
+            * self.captured_req_width
+            + self.captured_req_width
+            - 1
+        )
+        if self.buffers.hidden_states is not None:
+            self.buffers.hidden_states.zero_()
+        if self.buffers.dsa_seed_topk_capture is not None:
+            self.buffers.dsa_seed_topk_capture.fill_(-1)
 
     def _run_capture_tail_hooks(self, out, forward_batch, num_tokens: int) -> None:
         """The model runner's capture tail hooks, after the draft-extend forward of a

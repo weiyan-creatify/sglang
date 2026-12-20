@@ -405,7 +405,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 ),
             )
             if self.disable_padding
-            else cuda_graph_bs <= self.max_bs
+            else self._can_pad_to_captured_bs(cuda_graph_bs)
         )
 
         if self.require_mlp_sync:
@@ -416,6 +416,23 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             )
 
         return is_bs_supported
+
+    def _reset_buffers_for_capture(self) -> None:
+        super()._reset_buffers_for_capture()
+        self.buffers.extend_seq_lens.fill_(1)
+        self.extend_seq_lens_cpu[:] = [self.seq_len_fill_value] * self.max_bs
+        self.buffers.topk_p.zero_()
+        self.buffers.topk_index.zero_()
+        if self.buffers.hidden_states is not None:
+            self.buffers.hidden_states.zero_()
+        if self.buffers.draft_probs is not None:
+            self.buffers.draft_probs.zero_()
+        if self.buffers.sampling_seeds is not None:
+            self.buffers.sampling_seeds.zero_()
+        if self.buffers.dsa_seed_topk is not None:
+            self.buffers.dsa_seed_topk.zero_()
+        self.temperatures.fill_(1.0)
+        self.top_ks.fill_(TOP_K_ALL)
 
     # -----------------------------------------------------------------
     # Capture (per-shape)

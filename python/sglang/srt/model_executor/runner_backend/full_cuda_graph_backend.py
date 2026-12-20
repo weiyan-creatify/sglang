@@ -224,15 +224,27 @@ class FullCudaGraphBackend(BaseGraphBackend):
             else None
         )
 
-        # Two warmups so kernels are loaded and one-time setup is paid before capture.
+        # First shape gets two eager warmups: step 0 pays one-time lazy module/
+        # workspace setup, step 1 gives GraphPoolPrecarve a clean peak measurement
+        # (and populates _output_buffer when reuse_output_buffer is on). Later
+        # shapes already have the precarved pool and shared output buffer, so one
+        # eager warmup suffices to load any shape-specific kernels before capture.
+        # Keep two warmups when the scheduled per-shape profiler (wait=2) is active.
+        num_warmups = (
+            2
+            if not self._graphs
+            or profiler is not None
+            or (self._reuse_output_buffer and self._output_buffer is None)
+            else 1
+        )
         # post_warmup_hook lets the attention backend reset state that warmup mutated.
         warmup_output = None
-        for warmup_step in range(2):
+        for warmup_step in range(num_warmups):
             self._device_module.synchronize()
             self._tp_group.barrier()
             with self._precarve.measure():
                 output = forward_fn()
-            if self._reuse_output_buffer and warmup_step == 1:
+            if self._reuse_output_buffer and warmup_step == num_warmups - 1:
                 warmup_output = output
             del output
             if profiler is not None:

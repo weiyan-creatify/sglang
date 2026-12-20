@@ -1410,6 +1410,14 @@ class Scheduler(
             )
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
+        from sglang.srt.model_executor.runner.deferred_cuda_graph_capture import (
+            DeferredCudaGraphCapturer,
+        )
+
+        self.deferred_cuda_graph_capturer = DeferredCudaGraphCapturer.from_workers(
+            tp_worker=self.tp_worker,
+            draft_worker=self.draft_worker,
+        )
 
     def release_all_cuda_graphs(self) -> None:
         """Free the graphs init_all_cuda_graphs() captured. Graceful shutdown calls
@@ -1418,6 +1426,7 @@ class Scheduler(
             release_graph_runners,
         )
 
+        self.deferred_cuda_graph_capturer = None
         runners = self.tp_worker.cuda_graph_runners()
         if self.draft_worker is not None:
             runners += self.draft_worker.cuda_graph_runners()
@@ -7431,6 +7440,13 @@ class Scheduler(
             # Held responses are released by polling, not by a socket event:
             # keep polling, and yield the GIL to the completion's worker.
             time.sleep(0)
+        elif (
+            deferred_capturer := getattr(self, "deferred_cuda_graph_capturer", None)
+        ) is not None and deferred_capturer.has_pending():
+            deferred_capturer.step_on_idle(
+                forward_ct=self.forward_ct,
+                tp_group=get_parallel().tp_group,
+            )
         else:
             # sleep until next event
             self.maybe_sleep_on_idle()

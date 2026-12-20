@@ -177,7 +177,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 self._shared_output_buffer = None
 
         warmup_out = None
-        for _ in range(2):
+        num_warmups = 2 if not self._graphs else 1
+        for _ in range(num_warmups):
             self._device_module.synchronize()
             self._tp_group.barrier()
             with self._precarve.measure():

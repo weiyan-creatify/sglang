@@ -37,6 +37,7 @@ Backend selection comes from cuda_graph_config.prefill:
 
 from __future__ import annotations
 
+import bisect
 import copy
 import dataclasses
 import inspect
@@ -115,6 +116,9 @@ from sglang.srt.model_executor.runner.flashinfer_autotune import (
     flashinfer_tactics_cache_for_persistence,
 )
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
+from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
+    BreakableCudaGraphBackend,
+)
 from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
     FullCudaGraphBackend,
 )
@@ -1727,6 +1731,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return True
         if num_tokens > self.max_num_tokens:
             return False
+        if not self.capture_num_tokens or num_tokens > self.capture_num_tokens[-1]:
+            return False
         # No exact-shape check: load_batch bucket-pads; only reject
         # disproportionate padding waste.
         padded_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
@@ -2080,11 +2086,126 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self._capture()
             self._prime_rank_barrier_breaks()
 
+    def cuda_graph_output_capacity_rows(self, output: Any) -> Optional[int]:
+        """Pre-size BreakableCudaGraphBackend's shared output buffer to
+        ``max_num_tokens`` on the very first capture so progressive idle
+        capture can later add larger token buckets without reallocating."""
+        if (
+            isinstance(self.backend, BreakableCudaGraphBackend)
+            and not getattr(self, "enable_cp_bcg_capture", False)
+            and not self.model_runner.attn_tp_sequence_sharded(self.max_num_tokens)
+        ):
+            return self.max_num_tokens
+        return None
+
+    def _reset_buffers_for_capture(self, num_tokens: int) -> None:
+        """Reset static prefill input/index buffers and dummy request-pool rows
+        to reserved dummy slot 0 before a mid-serving deferred capture so live
+        radix-cached KV slots (>= 1) are never touched."""
+        buffers = getattr(self, "buffers", None)
+        if buffers is not None:
+            for attr in (
+                "input_ids",
+                "positions",
+                "out_cache_loc",
+                "num_token_non_padded",
+                "mrope_positions",
+                "mamba_track_indices",
+                "mamba_track_mask",
+                "mamba_track_seqlens",
+                "input_embeds",
+            ):
+                tensor = getattr(buffers, attr, None)
+                if tensor is not None:
+                    tensor.zero_()
+        if getattr(self, "static_draft_hidden_states", None) is not None:
+            self.static_draft_hidden_states.zero_()
+        req_pool = getattr(self.model_runner, "req_to_token_pool", None)
+        if req_pool is not None and getattr(req_pool, "req_to_token", None) is not None:
+            model_context_length = self.model_runner.model_config.context_len
+            context_length = min(
+                self.max_context_size or model_context_length, model_context_length
+            )
+            bs = max(1, (num_tokens + context_length - 1) // context_length)
+            width = min(num_tokens, req_pool.req_to_token.shape[1])
+            req_pool.req_to_token[:bs, :width].zero_()
+
+    def capture_deferred_batch_size(self, num_tokens: int) -> None:
+        """Capture one deferred prefill token bucket during an idle tick."""
+        self.device_module.synchronize()
+        self._reset_buffers_for_capture(num_tokens)
+        precarve = getattr(self.backend, "_precarve", None)
+        if (
+            precarve is not None
+            and self.capture_num_tokens
+            and num_tokens > self.capture_num_tokens[-1]
+        ):
+            precarve.minted = False
+        dp_flags = get_flags().dp
+        dp_flags.capturing_prefill_graph = True
+        try:
+            with (
+                torch.inference_mode(False),
+                torch.no_grad(),
+                self.model_context(),
+                freeze_gc(get_exec().graph.enable_cudagraph_gc),
+                graph_capture(
+                    stream=get_or_create_global_graph_capture_stream()
+                ) as graph_capture_context,
+            ):
+                self.stream = graph_capture_context.stream
+                with self.backend.capture_session(self.stream):
+                    self.capture_one_shape(num_tokens)
+                    if self._capture_chunked_prefix:
+                        for captured_n in self._prefix_capture_variants:
+                            self.capture_one_shape(
+                                num_tokens,
+                                prefix_num_chunks=captured_n,
+                            )
+        finally:
+            dp_flags.capturing_prefill_graph = False
+        if self._is_breakable_backend:
+            captured = self._attention_breaks
+            self._captured_mha_companion = self._captured_mha_companion or bool(
+                captured_mha_companion_layers(captured, self.mha_companion_layers)
+            )
+            self._attention_breaks = MappingProxyType(
+                restoring_prefill_attention_breaks(captured)
+            )
+        self.device_module.synchronize()
+        self.raw_num_tokens = 0
+        self.raw_bs = 0
+        if num_tokens not in self.capture_num_tokens:
+            bisect.insort(self.capture_num_tokens, num_tokens)
+        pending = getattr(self, "_pending_capture_num_tokens", None)
+        if pending is not None and num_tokens in pending:
+            pending.remove(num_tokens)
+
     def _capture(self) -> None:
         # Warm up + autotune kernels once before capture (run-once across the
         # decode + prefill runners; see BaseRunner.warmup).
         self.warmup()
         self._attention_breaks = {}
+
+        from sglang.srt.model_executor.runner.deferred_cuda_graph_capture import (
+            plan_startup_and_deferred_prefill_tokens,
+        )
+
+        full_count = len(self.capture_num_tokens)
+        startup_tokens, pending_tokens = plan_startup_and_deferred_prefill_tokens(self)
+        self._pending_capture_num_tokens = list(pending_tokens)
+        if self._pending_capture_num_tokens:
+            self.capture_num_tokens = list(startup_tokens)
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "Progressive CUDA graph capture (%s): capturing %d/%d core "
+                    "token shapes %s at startup; deferring %d shapes to idle.",
+                    type(self).__name__,
+                    len(self.capture_num_tokens),
+                    full_count,
+                    self.capture_num_tokens,
+                    len(self._pending_capture_num_tokens),
+                )
         dp_flags = get_flags().dp
         dp_flags.capturing_prefill_graph = True
         pool = getattr(self.model_runner, "token_to_kv_pool", None)

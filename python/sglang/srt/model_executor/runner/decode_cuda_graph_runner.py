@@ -25,13 +25,14 @@ Backend selection comes from cuda_graph_config.decode:
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import dataclasses
 import functools
 import inspect
 import logging
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Callable, Optional, Union, cast
+from typing import TYPE_CHECKING, Callable, Optional, Sequence, Union, cast
 
 import torch
 import tqdm
@@ -309,6 +310,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     private_input_ids = False
     # Set in __init__ under a MAX_LEN DP gather (see _set_dp_real_rows).
     dp_real_rows: Optional[torch.Tensor] = None
+    # Deferred batch sizes queued for idle capture after startup (per-instance list set in _capture).
+    _pending_capture_bs: Sequence[int] = ()
 
     def __init__(
         self,
@@ -975,6 +978,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.uocr_graph_io.record_tail if self.uocr_graph_io is not None else None
         )
 
+    def _can_pad_to_captured_bs(self, cuda_graph_bs: int) -> bool:
+        """Whether ``cuda_graph_bs`` can pad cleanly into an already-captured bucket."""
+        if not self.capture_bs or cuda_graph_bs > self.capture_bs[-1]:
+            return False
+        if not self._pending_capture_bs:
+            return True
+        bucket = self._pad_to_bucket(cuda_graph_bs, self.capture_bs)
+        if bucket == cuda_graph_bs:
+            return True
+        # While deferred capture is still filling large buckets (peak max_bs
+        # first), avoid huge temporary padding gaps (e.g. bs=36 -> 256) by
+        # falling back to eager until the coarse ladder fills in (~2 s).
+        return bucket <= max(cuda_graph_bs * 2, cuda_graph_bs + 8)
+
     def can_run_graph(self, forward_batch: ForwardBatch):
         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
             return False
@@ -1029,7 +1046,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         is_bs_supported = (
             self.backend.can_run(forward_batch, graph_key)
             if self.disable_padding
-            else cuda_graph_bs <= self.max_bs
+            else self._can_pad_to_captured_bs(cuda_graph_bs)
         )
 
         if self.require_mlp_sync:
@@ -1374,6 +1391,26 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return f"{role}_extend"
         return f"{role}_{mode.name.lower()}"
 
+    def _reset_buffers_for_capture(self) -> None:
+        """Restore static input buffers to safe capture-time dummy values.
+
+        share_buffers() coalesces seq_lens / seq_lens_cpu through the process-
+        wide pool, and prior serving replays leave live KV/request indices in
+        the index buffers. Resetting every index buffer to reserved dummy slot 0
+        ensures mid-serving idle captures never touch live radix-cached KV slots.
+        """
+        self.buffers.seq_lens.fill_(self.seq_len_fill_value)
+        self.buffers.seq_lens_cpu.fill_(self.seq_len_fill_value)
+        self.buffers.reset_index_buffers()
+        input_ids = getattr(self.buffers, "input_ids", None)
+        if input_ids is not None:
+            input_ids.zero_()
+        encoder_lens = getattr(self.buffers, "encoder_lens", None)
+        if encoder_lens is not None:
+            encoder_lens.fill_(getattr(self, "encoder_len_fill_value", 0))
+        self._staged_inputs = None
+        self._prefilled_inputs = None
+
     def _capture(self) -> None:
         # Warm up + autotune kernels once before capture (run-once across the
         # decode + prefill runners; see BaseRunner.warmup).
@@ -1387,6 +1424,27 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self.captured_req_width,
                 gathered_buffer_required=self.require_gathered_buffer,
             )
+
+        from sglang.srt.model_executor.runner.deferred_cuda_graph_capture import (
+            plan_startup_and_deferred_capture_bs,
+        )
+
+        full_bs_count = len(self.capture_bs)
+        startup_bs, pending_bs = plan_startup_and_deferred_capture_bs(self)
+        self._pending_capture_bs = list(pending_bs)
+        if self._pending_capture_bs:
+            self.capture_bs = list(startup_bs)
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "Progressive CUDA graph capture (%s): capturing %d/%d core "
+                    "batch sizes %s at startup; deferring %d batch sizes to idle.",
+                    type(self).__name__,
+                    len(self.capture_bs),
+                    full_bs_count,
+                    self.capture_bs,
+                    len(self._pending_capture_bs),
+                )
+
         profile_context = empty_context()
         # Holds the active torch profiler during capture so the backend can
         # advance its schedule (profiler.step()) per batch size. Only the
@@ -1399,18 +1457,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if profile_options.per_shape:
                 self._profiler = profile_context
 
-        # share_buffers() coalesces seq_lens / seq_lens_cpu through the process-
-        # wide pool, so they may alias a buffer seeded by an earlier runner (the
-        # eager registry fills them with 0). The capture-time attention-metadata
-        # plan reads these as the per-request KV length, and the prefill wrapper
-        # (DLLM_EXTEND) asserts kv_len >= qo_len, so restore the fill value the
-        # captured graph needs before capturing.
-        self.buffers.seq_lens.fill_(self.seq_len_fill_value)
-        self.buffers.seq_lens_cpu.fill_(self.seq_len_fill_value)
-        # Capture runs real forwards, so a mid-serving recapture would index --
-        # and write KV -- through the previous batch's live values. Replay is
-        # already covered by the registry's padding policy.
-        self.buffers.reset_index_buffers()
+        self._reset_buffers_for_capture()
         if uses_flashinfer_capture_replay(self):
             logger.info(
                 "FlashInfer autotune: decode graphs capture only stored tactics."
@@ -1434,35 +1481,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.backend.finish_capture_profile(profile_options, prof)
         self._profiler = None
 
-    def _capture_one_stream(self) -> None:
-        avail_mem = get_available_gpu_memory(
-            self.model_runner.device,
-            self.model_runner.gpu_id,
-            empty_cache=False,
-        )
-        # Reverse so cuda graphs share memory better.
-        capture_range = (
-            tqdm.tqdm(list(reversed(self.capture_bs)))
-            if get_parallel().tp_rank == 0
-            else reversed(self.capture_bs)
-        )
+    def _capture_batch_size(self, bs: int) -> None:
         lora_variants = ("lora", "nolora") if self.record_nolora_graph else (None,)
-        for bs in capture_range:
-            attention_variants = (
-                self.attention_graph_variants.capture_labels
-                if self._attention_varies_at(bs)
-                else (None,)
-            )
-            if get_parallel().tp_rank == 0:
-                avail_mem = get_available_gpu_memory(
-                    self.model_runner.device,
-                    self.model_runner.gpu_id,
-                    empty_cache=False,
-                )
-                capture_range.set_description(
-                    f"Capturing batches ({bs=} {avail_mem=:.2f} GB)"
-                )
-
+        attention_variants = (
+            self.attention_graph_variants.capture_labels
+            if self._attention_varies_at(bs)
+            else (None,)
+        )
+        try:
             for variant_label in lora_variants:
                 with capture_lora_variant(variant_label):
                     for attention_variant in attention_variants:
@@ -1489,7 +1515,60 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                     variant_label,
                                     attention_variant,
                                 )
-        _set_capture_attention_variant(None)
+        finally:
+            _set_capture_attention_variant(None)
+
+    def _capture_one_stream(self) -> None:
+        avail_mem = get_available_gpu_memory(
+            self.model_runner.device,
+            self.model_runner.gpu_id,
+            empty_cache=False,
+        )
+        # Reverse so cuda graphs share memory better.
+        capture_range = (
+            tqdm.tqdm(list(reversed(self.capture_bs)))
+            if get_parallel().tp_rank == 0
+            else reversed(self.capture_bs)
+        )
+        for bs in capture_range:
+            if get_parallel().tp_rank == 0:
+                avail_mem = get_available_gpu_memory(
+                    self.model_runner.device,
+                    self.model_runner.gpu_id,
+                    empty_cache=False,
+                )
+                capture_range.set_description(
+                    f"Capturing batches ({bs=} {avail_mem=:.2f} GB)"
+                )
+            self._capture_batch_size(bs)
+
+    def capture_deferred_batch_size(self, bs: int) -> None:
+        """Capture one deferred batch size during an idle scheduler tick."""
+        self.device_module.synchronize()
+        self._reset_buffers_for_capture()
+        # If graph-pool precarve is enabled and we are capturing a new peak
+        # size above startup_max_bs, allow precarve to carve the larger span.
+        precarve = getattr(self.backend, "_precarve", None)
+        if precarve is not None and self.capture_bs and bs > self.capture_bs[-1]:
+            precarve.minted = False
+        with (
+            torch.inference_mode(False),
+            torch.no_grad(),
+            model_capture_mode(),
+            self.model_context(),
+            freeze_gc(get_exec().graph.enable_cudagraph_gc),
+            graph_capture(
+                stream=get_or_create_global_graph_capture_stream()
+            ) as graph_capture_context,
+        ):
+            self.stream = graph_capture_context.stream
+            with self.backend.capture_session(self.stream):
+                self._capture_batch_size(bs)
+        self.device_module.synchronize()
+        if bs not in self.capture_bs:
+            bisect.insort(self.capture_bs, bs)
+        if bs in self._pending_capture_bs:
+            self._pending_capture_bs.remove(bs)
 
     def capture_one_shape(
         self,
