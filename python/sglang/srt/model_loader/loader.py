@@ -49,6 +49,10 @@ from sglang.srt.constants import GIB_BYTES
 from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
+from sglang.srt.model_loader.loaded_state import (
+    LoadedState,
+    defer_large_cuda_allocs_for_restore,
+)
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -404,6 +408,20 @@ def _modules_with_quant_method(model: nn.Module):
             yield module, quant_method
 
 
+def _warm_kernels_after_restore(model: nn.Module) -> None:
+    """Kernel warmups a model runs at the end of `load_weights`, which a
+    restored state skips.
+
+    TODO(cold-start): a stopgap that knows DeepSeek V4's warmup by name; a
+    model should declare such warmups itself.
+    """
+    if hasattr(model, "_mhc_prewarmed_at_load"):
+        prewarm = getattr(model, "_prewarm_mhc_kernels", None)
+        if prewarm is not None:
+            model._mhc_prewarmed_at_load = False
+            prewarm()
+
+
 class BaseModelLoader(ABC):
     """Base class for model loaders."""
 
@@ -444,7 +462,12 @@ def _validate_default_loader_extra_config(
         # options, so newer versions can add parameters without a SGLang update.
         return
 
-    allowed_keys = {"enable_multithread_load", "num_threads"}
+    allowed_keys = {
+        "enable_multithread_load",
+        "num_threads",
+        "loaded_state",
+        "loaded_state_dir",
+    }
     if load_format in (
         LoadFormat.AUTO,
         LoadFormat.SAFETENSORS,
@@ -1200,12 +1223,86 @@ class DefaultModelLoader(BaseModelLoader):
             # For full ModelOpt quantization, use ModelOptModelLoader
             return model.eval()
 
-        model = self.construct_model(
-            model_config=model_config, device_config=device_config
+        target_device = torch.device(device_config.device)
+        quant_config = self.model_quant_config(model_config)
+        loaded_state = LoadedState.from_extra_config(
+            self.load_config.model_loader_extra_config or {},
+            default_num_threads=self.DEFAULT_NUM_THREADS,
+            is_draft=model_config.is_draft_model,
+            draft_model_idx=self.load_config.draft_model_idx,
         )
-        return self.load_weights(
-            model=model, model_config=model_config, device_config=device_config
+        should_restore = loaded_state is not None and (
+            (
+                loaded_state.mode == "load"
+                and (
+                    not model_config.is_draft_model
+                    or loaded_state.has_saved_state()
+                )
+            )
+            or (loaded_state.mode == "auto" and loaded_state.has_saved_state())
         )
+        defer_init_allocs = False
+        if should_restore and target_device.type == "cuda":
+            from sglang.srt.utils.foundry_adapter import get_foundry_adapter
+
+            defer_init_allocs = not get_foundry_adapter().enabled
+
+        with set_default_torch_dtype(model_config.dtype):
+            with target_device:
+                if defer_init_allocs:
+                    try:
+                        with defer_large_cuda_allocs_for_restore(target_device):
+                            model = _initialize_model(
+                                model_config,
+                                self.load_config,
+                                quant_config,
+                            )
+                    except (NotImplementedError, RuntimeError) as exc:
+                        if "meta" not in str(exc).lower():
+                            raise
+                        logger.warning(
+                            "Deferred large-alloc model init hit meta-tensor "
+                            "op (%s); retrying with normal device allocation.",
+                            exc,
+                        )
+                        model = _initialize_model(
+                            model_config,
+                            self.load_config,
+                            quant_config,
+                        )
+                else:
+                    model = _initialize_model(
+                        model_config,
+                        self.load_config,
+                        quant_config,
+                    )
+
+            if should_restore:
+                loaded_state.restore(model)
+                _warm_kernels_after_restore(model)
+            else:
+                if (
+                    loaded_state is not None
+                    and loaded_state.mode == "load"
+                    and model_config.is_draft_model
+                ):
+                    logger.info(
+                        "No saved loaded state for draft model at %s; "
+                        "falling back to checkpoint load.",
+                        loaded_state._directory,
+                    )
+                    loaded_state = None
+                before_load = (
+                    None if loaded_state is None else LoadedState.describe(model)
+                )
+                self.load_weights_and_postprocess(
+                    model, self._get_all_weights(model_config, model), target_device
+                )
+                if loaded_state is not None:
+                    loaded_state.save(model, before_load)
+
+        self.counter_after_loading_weights = time.perf_counter()
+        return model.eval()
 
     @staticmethod
     def load_weights_and_postprocess(model, weights, target_device):
