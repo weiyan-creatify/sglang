@@ -110,5 +110,49 @@ class TestCPUGPTQDynamicConfig(CustomTestCase):
         self.assertNotIn("qweight", layer._parameters)
 
 
+class TestLazyQuantizationRegistry(CustomTestCase):
+    def test_override_keys_match_all_subclasses_overriding_method(self):
+        """Every built-in quantization class defining its own
+        override_quantization_method must be listed in
+        _OVERRIDE_QUANTIZATION_METHOD_KEYS so detect_quantization_override
+        cannot silently skip it."""
+        import importlib
+
+        from sglang.srt.layers.quantization import (
+            _BASE_SPECS,
+            _OVERRIDE_QUANTIZATION_METHOD_KEYS,
+            QuantizationConfig,
+            _LazyQuantizationRegistry,
+        )
+
+        base_fn = QuantizationConfig.override_quantization_method.__func__
+        missing = []
+        for key, (mod_name, cls_name) in _BASE_SPECS.items():
+            try:
+                cls = getattr(importlib.import_module(mod_name), cls_name)
+            except Exception:
+                continue
+            override_fn = getattr(cls, "override_quantization_method", None)
+            if (
+                override_fn is not None
+                and getattr(override_fn, "__func__", override_fn) is not base_fn
+                and key not in _OVERRIDE_QUANTIZATION_METHOD_KEYS
+            ):
+                missing.append((key, cls_name))
+        self.assertEqual(missing, [])
+
+        # Accessing a single entry must not resolve unrelated specs.
+        reg = _LazyQuantizationRegistry(
+            {
+                "a": ("sglang.srt.layers.quantization.fp8", "Fp8Config"),
+                "b": ("nonexistent.module.should_not_be_imported", "Nope"),
+            }
+        )
+        self.assertIn("a", reg)
+        self.assertIn("b", reg)
+        self.assertEqual(len(reg), 2)
+        self.assertEqual(reg["a"].__name__, "Fp8Config")
+
+
 if __name__ == "__main__":
     unittest.main()

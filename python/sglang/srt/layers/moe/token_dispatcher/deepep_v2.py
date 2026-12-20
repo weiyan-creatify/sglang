@@ -35,24 +35,40 @@ _SCALE_BLOCK_SIZE = 128
 _EXPERT_ALIGNMENT = 128
 _deepep_v2_import_error: Optional[BaseException] = None
 _fp8_quant_import_error: Optional[BaseException] = None
+_deepep_v2_loaded: bool = False
+use_deepep_v2: bool = False
+ElasticBuffer = None
 sglang_per_token_group_quant_fp8 = None
 
 
-try:
-    from deep_ep import ElasticBuffer
-
-    use_deepep_v2 = True
-except Exception as exc:  # deep_ep's import-time host checks; see deepep.py
-    use_deepep_v2 = False
-    _deepep_v2_import_error = exc
-
-if use_deepep_v2:
+def _ensure_deepep_v2_loaded() -> bool:
+    """Lazy-import `deep_ep.ElasticBuffer` on first DeepEP v2 use."""
+    global _deepep_v2_loaded, _deepep_v2_import_error, _fp8_quant_import_error
+    global use_deepep_v2, ElasticBuffer, sglang_per_token_group_quant_fp8
+    if use_deepep_v2:
+        return True
+    if _deepep_v2_loaded:
+        return False
+    _deepep_v2_loaded = True
     try:
-        from sglang.kernels.ops.quantization.fp8_kernel import (
-            sglang_per_token_group_quant_fp8,
-        )
-    except (ImportError, OSError) as exc:
-        _fp8_quant_import_error = exc
+        from deep_ep import ElasticBuffer as _ElasticBuffer
+
+        ElasticBuffer = _ElasticBuffer
+        use_deepep_v2 = True
+    except Exception as exc:  # deep_ep's import-time host checks; see deepep.py
+        use_deepep_v2 = False
+        _deepep_v2_import_error = exc
+
+    if use_deepep_v2:
+        try:
+            from sglang.kernels.ops.quantization.fp8_kernel import (
+                sglang_per_token_group_quant_fp8 as _quant_fp8,
+            )
+
+            sglang_per_token_group_quant_fp8 = _quant_fp8
+        except (ImportError, OSError) as exc:
+            _fp8_quant_import_error = exc
+    return use_deepep_v2
 
 
 class DeepEPv2DispatchOutput(NamedTuple):
@@ -101,7 +117,7 @@ def _raise_deepep_v2_import_error() -> None:
 
 
 def _ensure_deepep_v2_available() -> None:
-    if not use_deepep_v2:
+    if not _ensure_deepep_v2_loaded():
         _raise_deepep_v2_import_error()
 
 

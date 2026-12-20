@@ -50,24 +50,49 @@ if TYPE_CHECKING:
     from sglang.srt.batch_overlap.single_batch_overlap import CombineOverlapArgs
 
 _deepep_import_error: Optional[BaseException] = None
-try:
-    if _use_zbal:
-        from zbal.zbal.deepep_adaptor import Config
-        from zbal.zbal_buffer import Buffer
-    else:
-        from deep_ep import Buffer, Config
+_deepep_loaded: bool = False
+use_deepep: bool = False
+Buffer = None
+Config = None
+sglang_per_token_group_quant_fp8 = None
 
-    if not _is_npu:
-        from sglang.kernels.ops.quantization.fp8_kernel import (
-            sglang_per_token_group_quant_fp8,
-        )
 
-    use_deepep = True
-except Exception as exc:
-    # deep_ep's import-time host checks raise more than ImportError; defer any
-    # failure to the first DeepEP use so other models still start.
-    use_deepep = False
-    _deepep_import_error = exc
+def _ensure_deepep_imported() -> bool:
+    """Lazy-import `deep_ep` on first DeepEP use so non-DeepEP servers avoid
+    its import-time NCCL library comparison (`filecmp.cmp`) in every process."""
+    global _deepep_loaded, _deepep_import_error, use_deepep
+    global Buffer, Config, sglang_per_token_group_quant_fp8
+    if use_deepep:
+        return True
+    if _deepep_loaded:
+        return False
+    _deepep_loaded = True
+    try:
+        if _use_zbal:
+            from zbal.zbal.deepep_adaptor import Config as _Config
+            from zbal.zbal_buffer import Buffer as _Buffer
+        else:
+            from deep_ep import Buffer as _Buffer
+            from deep_ep import Config as _Config
+
+        Buffer = _Buffer
+        Config = _Config
+
+        if not _is_npu:
+            from sglang.kernels.ops.quantization.fp8_kernel import (
+                sglang_per_token_group_quant_fp8 as _quant_fp8,
+            )
+
+            sglang_per_token_group_quant_fp8 = _quant_fp8
+
+        use_deepep = True
+    except Exception as exc:
+        # deep_ep's import-time host checks raise more than ImportError; defer any
+        # failure to the first DeepEP use so other models still start.
+        use_deepep = False
+        _deepep_import_error = exc
+    return use_deepep
+
 
 from enum import Enum, IntEnum, auto
 
@@ -275,6 +300,7 @@ class DeepEPBuffer:
         state = cls._state()
         if state.buffer is not None:
             return state.buffer
+        _ensure_deepep_imported()
 
         state.hidden_size = hidden_size
         state.num_max_dispatch_tokens_per_rank = num_max_dispatch_tokens_per_rank
@@ -493,6 +519,7 @@ class DeepEPConfig(BaseDispatcherConfig):
     _instance = None
 
     def __init__(self):
+        _ensure_deepep_imported()
         config_str = get_deepep_config()
         if config_str:
             config_parsed = load_json_config(config_str)
@@ -620,7 +647,7 @@ class _DeepEPDispatcherImplBase:
         deepep_mode: DeepEPMode,
         runner_backend=None,
     ):
-        if not use_deepep:
+        if not _ensure_deepep_imported():
             raise ImportError(
                 "DeepEP is not available. Please install DeepEP package from "
                 "https://github.com/deepseek-ai/deepep."
@@ -940,7 +967,6 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
     ):
-
         if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM or _use_aiter or _is_npu:
             output = hidden_states
         else:

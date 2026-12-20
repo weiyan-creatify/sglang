@@ -8,12 +8,43 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-try:
-    from torchcodec.decoders import VideoDecoder
+_resolved_backend: str | None = None
+_VideoDecoder = None
 
-    _BACKEND = "torchcodec"
-except (ImportError, RuntimeError):
-    _BACKEND = "decord"
+
+def get_video_backend() -> str:
+    """Resolve and cache the video decoder backend lazily on first use."""
+    global _resolved_backend, _VideoDecoder
+    override = globals().get("_BACKEND")
+    if override is not None:
+        return override
+    if _resolved_backend is None:
+        try:
+            from torchcodec.decoders import VideoDecoder as _TCVideoDecoder
+
+            _VideoDecoder = _TCVideoDecoder
+            _resolved_backend = "torchcodec"
+        except (ImportError, RuntimeError):
+            _resolved_backend = "decord"
+    return _resolved_backend
+
+
+def _get_video_decoder_cls():
+    override = globals().get("VideoDecoder")
+    if override is not None:
+        return override
+    get_video_backend()
+    return _VideoDecoder
+
+
+def __getattr__(name: str):
+    if name == "_BACKEND":
+        return get_video_backend()
+    if name == "VideoDecoder":
+        get_video_backend()
+        if _VideoDecoder is not None:
+            return _VideoDecoder
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 _cuda_backend_enabled: bool | None = None
@@ -57,7 +88,7 @@ class VideoDecoderWrapper:
         self._source_bytes = source if isinstance(source, bytes) else None
         self._source_path = source if isinstance(source, str) else None
         self._tmp_path = None
-        if _BACKEND == "torchcodec":
+        if get_video_backend() == "torchcodec":
             import torch
 
             kwargs = {"dimension_order": "NHWC"}
@@ -66,14 +97,15 @@ class VideoDecoderWrapper:
                 # so pin the GPU this thread selected.
                 kwargs["device"] = f"cuda:{torch.cuda.current_device()}"
             self._tc_kwargs = kwargs
+            decoder_cls = _get_video_decoder_cls()
             try:
-                self._decoder = VideoDecoder(source, **kwargs)
+                self._decoder = decoder_cls(source, **kwargs)
             except RuntimeError:
                 if "device" in kwargs:
                     logger.warning("CUDA video decoding failed, falling back to CPU.")
                     kwargs.pop("device")
                     self._tc_kwargs = kwargs
-                    self._decoder = VideoDecoder(source, **kwargs)
+                    self._decoder = decoder_cls(source, **kwargs)
                 else:
                     raise
         else:
@@ -99,7 +131,7 @@ class VideoDecoderWrapper:
         """Return one NHWC uint8 frame (numpy on CPU, tensor on CUDA)."""
         count = len(range(*idx.indices(len(self)))) if isinstance(idx, slice) else 1
         self._check_batch_size(count)
-        if _BACKEND == "torchcodec":
+        if get_video_backend() == "torchcodec":
             frame = self._decoder[idx]
             data = frame.data if hasattr(frame, "data") else frame
             return data if data.is_cuda else data.numpy()
@@ -109,14 +141,14 @@ class VideoDecoderWrapper:
 
     @property
     def avg_fps(self) -> float:
-        if _BACKEND == "torchcodec":
+        if get_video_backend() == "torchcodec":
             return self._decoder.metadata.average_fps
         else:
             return self._decoder.get_avg_fps()
 
     @property
     def decodes_on_cuda(self) -> bool:
-        if _BACKEND != "torchcodec":
+        if get_video_backend() != "torchcodec":
             return False
         import torch
 
@@ -124,7 +156,7 @@ class VideoDecoderWrapper:
 
     @cached_property
     def frame_shape(self) -> tuple[int, int]:
-        if _BACKEND == "torchcodec":
+        if get_video_backend() == "torchcodec":
             metadata = self._decoder.metadata
             height = getattr(metadata, "height", None)
             width = getattr(metadata, "width", None)
@@ -142,7 +174,7 @@ class VideoDecoderWrapper:
     def get_frames_at(self, indices: list):
         """Return NHWC uint8 frames (numpy on CPU, tensor on CUDA)."""
         self._check_batch_size(len(indices))
-        if _BACKEND == "torchcodec":
+        if get_video_backend() == "torchcodec":
             batch = self._decoder.get_frames_at(indices)
             return batch.data if batch.data.is_cuda else batch.data.numpy()
         else:
@@ -153,8 +185,9 @@ class VideoDecoderWrapper:
         import torch
 
         self._check_batch_size(len(indices))
+        backend = get_video_backend()
         if (
-            _BACKEND == "torchcodec"
+            backend == "torchcodec"
             and self._num_decode_threads != 1
             and len(indices) > 1
         ):
@@ -165,7 +198,7 @@ class VideoDecoderWrapper:
             if num_threads > 1:
                 return self._parallel_decode(indices, num_threads)
 
-        if _BACKEND == "torchcodec":
+        if backend == "torchcodec":
             return self._decoder.get_frames_at(indices).data
         else:
             arr = self._decoder.get_batch(indices).asnumpy()
@@ -182,7 +215,7 @@ class VideoDecoderWrapper:
         kwargs = self._tc_kwargs
 
         def _decode_chunk(chunk):
-            d = VideoDecoder(source, **kwargs)
+            d = _get_video_decoder_cls()(source, **kwargs)
             return d.get_frames_at(chunk).data
 
         with ThreadPoolExecutor(max_workers=len(chunks)) as executor:

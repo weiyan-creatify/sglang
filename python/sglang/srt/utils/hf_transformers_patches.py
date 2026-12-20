@@ -272,6 +272,90 @@ class _PatchLlamaModelingOnImport(importlib.abc.MetaPathFinder):
         return spec
 
 
+_IMAGE_PROCESSING_UTILS = "transformers.image_processing_utils"
+_IMAGE_PROCESSING_BACKENDS = "transformers.image_processing_backends"
+
+
+class _PatchModuleOnImport(importlib.abc.MetaPathFinder):
+    """Apply a patch function lazily when a target module is first imported."""
+
+    def __init__(self, target_module: str, patch_fn):
+        self._target_module = target_module
+        self._patch_fn = patch_fn
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname != self._target_module:
+            return None
+        try:
+            sys.meta_path.remove(self)
+        except ValueError:
+            pass
+        spec = importlib.util.find_spec(fullname)
+        if spec is None or spec.loader is None:
+            return spec
+        exec_module = spec.loader.exec_module
+
+        def exec_and_patch(module):
+            exec_module(module)
+            self._patch_fn(module)
+
+        spec.loader.exec_module = exec_and_patch
+        return spec
+
+
+def _apply_patch_on_import(module_name: str, patch_fn) -> None:
+    module = sys.modules.get(module_name)
+    if module is not None:
+        patch_fn(module)
+    else:
+        sys.meta_path.insert(0, _PatchModuleOnImport(module_name, patch_fn))
+
+
+def _patch_image_processor_kwargs_on_module(module) -> None:
+    BaseImageProcessor = getattr(module, "BaseImageProcessor", None)
+    if BaseImageProcessor is None:
+        return
+    if getattr(BaseImageProcessor.__call__, "_sglang_kwargs_patched", False):
+        return
+
+    original = BaseImageProcessor.__call__
+    accepted_kwargs_cache = {}
+    warned_unsupported_kwargs = set()
+
+    def safe_call(self, images, *args, **kwargs):
+        processor_type = type(self)
+        accepted_kwargs = accepted_kwargs_cache.get(processor_type)
+        if accepted_kwargs is None and processor_type not in accepted_kwargs_cache:
+            sig = inspect.signature(self.preprocess)
+            params = sig.parameters
+            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                accepted_kwargs = None
+            else:
+                accepted_kwargs = frozenset(params)
+            accepted_kwargs_cache[processor_type] = accepted_kwargs
+
+        if accepted_kwargs is None:
+            return original(self, images, *args, **kwargs)
+
+        dropped = frozenset(kwargs) - accepted_kwargs
+        if dropped:
+            warning_key = (processor_type, dropped)
+            if warning_key not in warned_unsupported_kwargs:
+                logger.warning(
+                    "Image processor %s.preprocess() does not accept %s; "
+                    "filtering them before preprocessing. Update the model's image "
+                    "processor to accept **kwargs.",
+                    processor_type.__name__,
+                    sorted(dropped),
+                )
+                warned_unsupported_kwargs.add(warning_key)
+            kwargs = {k: v for k, v in kwargs.items() if k in accepted_kwargs}
+        return original(self, images, *args, **kwargs)
+
+    safe_call._sglang_kwargs_patched = True
+    BaseImageProcessor.__call__ = safe_call
+
+
 def _patch_image_processor_kwargs():
     """Allow remote image processors that lack ``**kwargs`` in preprocess().
 
@@ -281,56 +365,50 @@ def _patch_image_processor_kwargs():
     crash with ``TypeError``.
 
     Fix: wrap ``__call__`` and filter unsupported kwargs before invoking
-    ``preprocess()``.  The accepted-kwargs set is cached per processor class:
-    apart from avoiding the exception/logging slow path, this matters for VLM
-    requests that preprocess many images on the request critical path.
+    ``preprocess()``.  Deferred until ``transformers.image_processing_utils``
+    is actually imported so text-only launches avoid pulling in ``torchvision``
+    and ``torch._dynamo``.
 
     TODO(upstream): KimiVL image_processing_kimi_vl.py needs ``**kwargs``.
     """
+    _apply_patch_on_import(
+        _IMAGE_PROCESSING_UTILS, _patch_image_processor_kwargs_on_module
+    )
+
+
+def _patch_image_process_cuda_tensor_on_module(ipb) -> None:
     try:
-        from transformers.image_processing_utils import BaseImageProcessor
-
-        original = BaseImageProcessor.__call__
-        accepted_kwargs_cache = {}
-        warned_unsupported_kwargs = set()
-
-        def safe_call(self, images, *args, **kwargs):
-            processor_type = type(self)
-            accepted_kwargs = accepted_kwargs_cache.get(processor_type)
-            if accepted_kwargs is None and processor_type not in accepted_kwargs_cache:
-                sig = inspect.signature(self.preprocess)
-                params = sig.parameters
-                if any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                ):
-                    accepted_kwargs = None
-                else:
-                    accepted_kwargs = frozenset(params)
-                accepted_kwargs_cache[processor_type] = accepted_kwargs
-
-            if accepted_kwargs is None:
-                return original(self, images, *args, **kwargs)
-
-            dropped = frozenset(kwargs) - accepted_kwargs
-            if dropped:
-                warning_key = (processor_type, dropped)
-                if warning_key not in warned_unsupported_kwargs:
-                    logger.warning(
-                        "Image processor %s.preprocess() does not accept %s; "
-                        "filtering them before preprocessing. Update the model's image "
-                        "processor to accept **kwargs.",
-                        processor_type.__name__,
-                        sorted(dropped),
-                    )
-                    warned_unsupported_kwargs.add(warning_key)
-                kwargs = {k: v for k, v in kwargs.items() if k in accepted_kwargs}
-            return original(self, images, *args, **kwargs)
-
-        BaseImageProcessor.__call__ = safe_call
+        import torch
     except ImportError:
-        logger.debug(
-            "_patch_image_processor_kwargs: BaseImageProcessor not importable, patch skipped"
-        )
+        return
+
+    for cls_name in ("PilBackend",):
+        cls = getattr(ipb, cls_name, None)
+        if cls is None or not hasattr(cls, "process_image"):
+            continue
+        if getattr(cls.process_image, "_sglang_cuda_tensor_patched", False):
+            continue
+        original = cls.process_image
+
+        def patched_process_image(
+            self, image, *args, _orig=original, _Tensor=torch.Tensor, **kwargs
+        ):
+            if isinstance(image, _Tensor) and image.device.type in ("cuda", "npu"):
+                image = image.cpu()
+            result = _orig(self, image, *args, **kwargs)
+            # Check channels after process_image converts the layout to CHW.
+            do_convert_rgb = kwargs.get("do_convert_rgb", args[0] if args else False)
+            if (
+                do_convert_rgb
+                and isinstance(image, _Tensor)
+                and result.ndim == 3
+                and result.shape[0] == 1
+            ):
+                result = result.repeat(3, axis=0)
+            return result
+
+        patched_process_image._sglang_cuda_tensor_patched = True
+        cls.process_image = patched_process_image
 
 
 def _patch_image_process_cuda_tensor():
@@ -343,42 +421,14 @@ def _patch_image_process_cuda_tensor():
     tensor stays single-channel even when ``do_convert_rgb`` is requested.
     Processors that normalize with three RGB means then fail on that channel.
 
+    Deferred until ``transformers.image_processing_backends`` is imported so
+    text-only launches do not pay for image-processing/torchvision imports.
+
     TODO(upstream): report to HF transformers.
     """
-    try:
-        import torch
-        import transformers.image_processing_backends as ipb
-
-        for cls_name in ("PilBackend",):
-            cls = getattr(ipb, cls_name, None)
-            if cls is None or not hasattr(cls, "process_image"):
-                continue
-            original = cls.process_image
-
-            def patched_process_image(
-                self, image, *args, _orig=original, _Tensor=torch.Tensor, **kwargs
-            ):
-                if isinstance(image, _Tensor) and image.device.type in ("cuda", "npu"):
-                    image = image.cpu()
-                result = _orig(self, image, *args, **kwargs)
-                # Check channels after process_image converts the layout to CHW.
-                do_convert_rgb = kwargs.get(
-                    "do_convert_rgb", args[0] if args else False
-                )
-                if (
-                    do_convert_rgb
-                    and isinstance(image, _Tensor)
-                    and result.ndim == 3
-                    and result.shape[0] == 1
-                ):
-                    result = result.repeat(3, axis=0)
-                return result
-
-            cls.process_image = patched_process_image
-    except ImportError:
-        logger.debug(
-            "_patch_image_process_cuda_tensor: required modules not importable, patch skipped"
-        )
+    _apply_patch_on_import(
+        _IMAGE_PROCESSING_BACKENDS, _patch_image_process_cuda_tensor_on_module
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 """Translate DeepSeek V4.1 HF configs to the runtime's flat config schema."""
 
-from transformers import DeepseekV3Config, PretrainedConfig
+from transformers.configuration_utils import PretrainedConfig
+from transformers.models.deepseek_v3.configuration_deepseek_v3 import DeepseekV3Config
 
 _VISION_FIELDS = {
     "num_hidden_layers": "vision_n_layers",

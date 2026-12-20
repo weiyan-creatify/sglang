@@ -101,5 +101,82 @@ class TestLazyDefaultModels(CustomTestCase):
         self.assertEqual(self.import_calls, [DEFAULT_PACKAGE, "another.models"])
 
 
+class TestIndexedLazyModelRegistry(CustomTestCase):
+    def test_indexed_arch_imports_only_its_module_and_falls_back_on_miss(self):
+        """An indexed architecture must resolve by importing only its single
+        module; an unindexed architecture must fall back to full default loading."""
+        import types
+
+        fake_module = types.SimpleNamespace(EntryClass=[_DefaultModel])
+        imported_modules = []
+        default_loads = []
+
+        def fake_import_module(name):
+            imported_modules.append(name)
+            return fake_module
+
+        def fake_import_classes(package_name, strict=False):
+            default_loads.append(package_name)
+            return {"UnindexedArch": _ExternalModel}
+
+        registry = _ModelRegistry(
+            _default_models_loaded=False,
+            _indexed_modules={"_DefaultModel": "sglang.srt.models.fake_single"},
+        )
+        with (
+            patch.object(
+                registry_module.importlib,
+                "import_module",
+                side_effect=fake_import_module,
+            ),
+            patch.object(
+                registry_module,
+                "import_model_classes",
+                side_effect=fake_import_classes,
+            ),
+        ):
+            self.assertTrue(registry.is_arch_supported("_DefaultModel"))
+            cls, arch = registry.resolve_model_cls(["_DefaultModel"])
+            self.assertIs(cls, _DefaultModel)
+            self.assertEqual(arch, "_DefaultModel")
+            self.assertEqual(imported_modules, ["sglang.srt.models.fake_single"])
+            self.assertEqual(default_loads, [])
+
+            cls2, arch2 = registry.resolve_model_cls(["UnindexedArch"])
+            self.assertIs(cls2, _ExternalModel)
+            self.assertEqual(arch2, "UnindexedArch")
+            self.assertEqual(default_loads, [DEFAULT_PACKAGE])
+
+    def test_extract_static_entry_names_handles_forms_and_large_files(self):
+        """Static EntryClass scanning must handle single names, lists, tuples,
+        and files where EntryClass sits before the last 4096 bytes."""
+        import os
+        import tempfile
+
+        cases = [
+            ("single", "class Foo: pass\nEntryClass = Foo\n", ["Foo"]),
+            (
+                "list_multiline",
+                "EntryClass = [\n    Foo,\n    Bar,\n]\n",
+                ["Foo", "Bar"],
+            ),
+            ("tuple", "EntryClass = (Alpha, Beta)\n", ["Alpha", "Beta"]),
+            (
+                "before_tail_window",
+                "EntryClass = EarlyModel\n" + ("# padding line\n" * 400),
+                ["EarlyModel"],
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name, src, expected in cases:
+                with self.subTest(name=name):
+                    path = os.path.join(tmpdir, f"{name}.py")
+                    with open(path, "w") as f:
+                        f.write(src)
+                    self.assertEqual(
+                        registry_module._extract_static_entry_names(path), expected
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2673,8 +2673,11 @@ class ModelConfig:
 
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:
-        # Deferred: the registry imports every quantization method's kernels.
-        from sglang.srt.layers.quantization import QUANTIZATION_METHODS
+        # Deferred: the registry imports quantization methods on demand.
+        from sglang.srt.layers.quantization import (
+            QUANTIZATION_METHODS,
+            detect_quantization_override,
+        )
 
         supported_quantization = [*QUANTIZATION_METHODS]
         rocm_supported_quantization = [
@@ -2795,14 +2798,12 @@ class ModelConfig:
             if self.quantization not in REQUANTIZATION_METHODS:
                 # Detect which checkpoint is it
                 if not preserve_online_draft_quantization:
-                    for _, method in QUANTIZATION_METHODS.items():
-                        quantization_override = method.override_quantization_method(
-                            quant_cfg, self.quantization
-                        )
-                        if quantization_override:
-                            quant_method = quantization_override
-                            self.quantization = quantization_override
-                            break
+                    quantization_override = detect_quantization_override(
+                        quant_cfg, self.quantization
+                    )
+                    if quantization_override:
+                        quant_method = quantization_override
+                        self.quantization = quantization_override
 
             # Verify quantization configurations.
             if self.quantization is None:

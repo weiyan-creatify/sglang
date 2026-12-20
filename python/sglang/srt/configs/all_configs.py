@@ -216,3 +216,9 @@ __all__ = [
     "Xing4_0Config",
     "ZayaConfig",
 ]
+
+# Importing `all_configs` explicitly (e.g. in unit tests validating every
+# AutoConfig registration) populates all lazy registry entries as well.
+from sglang.srt.hf_transformers.common import ensure_all_configs_registered
+
+ensure_all_configs_registered()

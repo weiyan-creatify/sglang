@@ -4,6 +4,7 @@
 
 import inspect
 import logging
+import sys
 from enum import Enum
 from functools import cached_property
 from typing import Dict, List, Optional, Tuple
@@ -66,15 +67,8 @@ from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     QuantizationConfig,
 )
-from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
-    CompressedTensorsFusedMoEMethod,
-)
-from sglang.srt.layers.quantization.compressed_tensors.schemes import (
-    CompressedTensorsMxInt4MoE,
-)
 from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import quantize_block_fp8_weight_to_mxfp4
-from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4MoE
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
@@ -674,9 +668,23 @@ class FusedMoE(torch.nn.Module):
         )
         # Packed NVFP4 experts on the routed TRT-LLM runner also return the
         # do_finalize=False triple; their compressed-tensors method holds the scheme.
+        ct_mod = sys.modules.get(
+            "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors"
+        )
+        ct_moe_cls = (
+            getattr(ct_mod, "CompressedTensorsFusedMoEMethod", None)
+            if ct_mod is not None
+            else None
+        )
+        m3_mod = sys.modules.get("sglang.srt.layers.quantization.minimax_m3_nvfp4")
+        m3_moe_cls = (
+            getattr(m3_mod, "MiniMaxM3Nvfp4MoE", None) if m3_mod is not None else None
+        )
         packed_nvfp4_routed_deferred = (
-            isinstance(self.quant_method, CompressedTensorsFusedMoEMethod)
-            and isinstance(self.scheme, MiniMaxM3Nvfp4MoE)
+            ct_moe_cls is not None
+            and m3_moe_cls is not None
+            and isinstance(self.quant_method, ct_moe_cls)
+            and isinstance(self.scheme, m3_moe_cls)
             and self.scheme.use_flashinfer_trtllm
         )
         qwen4_bf16_deferred = (
@@ -1597,10 +1605,18 @@ class FusedMoE(torch.nn.Module):
         # ModelOpt NVFP4 reorders weights and block scales in _load_w13;
         # its per-tensor global scales retain the logical [gate, up] order.
         # These other methods also reorder their per-tensor scales.
+        ct_schemes_mod = sys.modules.get(
+            "sglang.srt.layers.quantization.compressed_tensors.schemes"
+        )
+        ct_mxint4_cls = (
+            getattr(ct_schemes_mod, "CompressedTensorsMxInt4MoE", None)
+            if ct_schemes_mod is not None
+            else None
+        )
         if self.use_flashinfer_trtllm_moe and (
             isinstance(method, Fp8MoEMethod)
             or isinstance(method, UnquantizedFusedMoEMethod)
-            or isinstance(method, CompressedTensorsMxInt4MoE)
+            or (ct_mxint4_cls is not None and isinstance(method, ct_mxint4_cls))
         ):
             shard_id = {"w1": "w3", "w3": "w1", "w2": "w2"}[shard_id]
 

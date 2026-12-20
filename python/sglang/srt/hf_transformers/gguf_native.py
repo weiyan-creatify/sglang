@@ -38,9 +38,15 @@ from copy import deepcopy
 from functools import lru_cache
 from typing import Any, Callable, Dict, Optional
 
-from transformers import PretrainedConfig
+from transformers.configuration_utils import PretrainedConfig
 
-from sglang.srt.configs.muse_glimmer import MuseGlimmerConfig
+
+def _build_muse_glimmer_from_gguf(gguf_path: str) -> PretrainedConfig:
+    from sglang.srt.configs.muse_glimmer import MuseGlimmerConfig
+
+    return MuseGlimmerConfig.from_gguf(gguf_path)
+
+
 from sglang.srt.hf_transformers.dflash_gguf import (
     _extract_dflash_gguf_metadata,
     build_plain_dflash_gguf_config,
@@ -49,7 +55,7 @@ from sglang.srt.hf_transformers.dflash_gguf import (
 from sglang.srt.hf_transformers.lilicorr_gguf import build_lilicorr_gguf_config
 
 GGUF_NATIVE_CONFIG_BUILDERS: Dict[str, Callable[[str], PretrainedConfig]] = {
-    "muse-glimmer": MuseGlimmerConfig.from_gguf,
+    "muse-glimmer": _build_muse_glimmer_from_gguf,
 }
 
 

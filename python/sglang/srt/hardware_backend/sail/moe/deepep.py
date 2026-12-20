@@ -28,7 +28,7 @@ from sglang.srt.layers.moe.token_dispatcher.deepep import (
 from sglang.srt.layers.moe.utils import DispatcherOutputDtype
 
 # Vendor builds differ in whether the buffer exposes a timeout knob.
-DEEPEP_SUPPORT_TIMEOUT_CONTROL = deepep.use_deepep and hasattr(
+DEEPEP_SUPPORT_TIMEOUT_CONTROL = deepep._ensure_deepep_imported() and hasattr(
     deepep.Buffer, "set_timeout_seconds"
 )
 

@@ -17,10 +17,9 @@ import copy
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from transformers import PretrainedConfig, Qwen3Config
-from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
+from transformers.configuration_utils import PretrainedConfig
+from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
-from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
 from sglang.srt.configs.deepseek_v41 import (
     DeepseekV41Config,
     normalize_deepseek_v41_config,
@@ -55,6 +54,8 @@ from .common import (
     _is_deepseek_ocr_model,
     _override_v_head_dim_if_zero,
     check_gguf_file,
+    ensure_all_configs_registered,
+    ensure_config_registered,
     get_hf_text_config,
     gguf_sidecar_dir,
     resolve_runai_obj_uri,
@@ -282,12 +283,41 @@ class HfModelConfigParser(ModelConfigParserBase):
         if config is None:
             config = _try_load_raw_mamba_config(model, revision, **kwargs)
         if config is None:
-            config = AutoConfig.from_pretrained(
-                model,
-                trust_remote_code=trust_remote_code,
-                revision=revision,
-                **kwargs,
-            )
+            # Lazily register only the checkpoint's custom model_type(s) before
+            # AutoConfig.from_pretrained so unrelated VLM configs are skipped.
+            try:
+                cfg_dict, _ = PretrainedConfig.get_config_dict(
+                    model, revision=revision, **kwargs
+                )
+                ensure_config_registered(cfg_dict.get("model_type"))
+                for sub_key in (
+                    "text_config",
+                    "vision_config",
+                    "audio_config",
+                    "llm_config",
+                    "language_config",
+                    "thinker_config",
+                ):
+                    sub = cfg_dict.get(sub_key)
+                    if isinstance(sub, dict):
+                        ensure_config_registered(sub.get("model_type"))
+            except Exception:
+                pass
+            try:
+                config = AutoConfig.from_pretrained(
+                    model,
+                    trust_remote_code=trust_remote_code,
+                    revision=revision,
+                    **kwargs,
+                )
+            except (KeyError, ValueError):
+                ensure_all_configs_registered()
+                config = AutoConfig.from_pretrained(
+                    model,
+                    trust_remote_code=trust_remote_code,
+                    revision=revision,
+                    **kwargs,
+                )
 
         if config.model_type == "gemma4_text" and "gguf_file" in kwargs:
             from gguf import GGUFReader
@@ -344,6 +374,8 @@ class HfModelConfigParser(ModelConfigParserBase):
         is_ocr2 = _is_deepseek_ocr2_model(config)
 
         if is_ocr2:
+            from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
+
             config = DeepseekVLV2Config.from_pretrained(model, revision=revision)
             _apply_deepseek_ocr_overrides(config, model)
         elif isinstance(config, DeepseekV41Config):
@@ -520,6 +552,10 @@ def get_config(
         config.dflash_config = {**config.dflash_config, "block_size": size}
 
     if is_gguf and not gguf_has_sidecar_config:
+        from transformers.models.auto.modeling_auto import (
+            MODEL_FOR_CAUSAL_LM_MAPPING_NAMES,
+        )
+
         if config.model_type not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
             raise RuntimeError(
                 f"Can't get gguf config for {config.model_type}. Place a "

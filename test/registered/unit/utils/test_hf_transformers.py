@@ -1212,5 +1212,24 @@ class TestLayerTypesValidationPatch(CustomTestCase):
             )
 
 
+class TestLazyCustomConfigRegistry(CustomTestCase):
+    def test_all_lazy_config_specs_resolve_to_pretrained_config_subclasses(self):
+        """Every entry in _LAZY_CONFIG_SPECS must point to an importable
+        PretrainedConfig subclass so lazy AutoConfig registration cannot fail
+        at runtime for a newly added or renamed config."""
+        import importlib
+
+        from sglang.srt.hf_transformers.common import _LAZY_CONFIG_SPECS
+
+        for model_type, (mod_name, cls_name) in _LAZY_CONFIG_SPECS.items():
+            with self.subTest(model_type=model_type):
+                mod = importlib.import_module(mod_name)
+                cls = getattr(mod, cls_name)
+                self.assertTrue(
+                    issubclass(cls, PretrainedConfig),
+                    f"{mod_name}.{cls_name} is not a PretrainedConfig subclass",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
