@@ -56,7 +56,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.scheduler import run_scheduler_process
+from sglang.srt.managers.scheduler_entry import run_scheduler_process
 from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.mem_cache.hicache_storage import merge_l3_layouts
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
@@ -1043,7 +1043,9 @@ class DataParallelController:
 
 
 def run_scheduler_process_with_init_pipe(run_scheduler_process_func: Callable, pipe):
-    # Unpickling the callable imports the scheduler before waiting for DP setup.
+    # Pre-import the scheduler while waiting for DP controller setup.
+    import sglang.srt.managers.scheduler  # noqa: F401
+
     kill_itself_when_parent_died()
     try:
         scheduler_args, display_ranks = pipe.recv()

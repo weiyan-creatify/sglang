@@ -1,19 +1,14 @@
+from __future__ import annotations
+
 import json
 import logging
 import re
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 
-try:
-    from xgrammar import StructuralTag, get_model_structural_tag
-except ImportError:
-    StructuralTag = Any
-    get_model_structural_tag = None
-
-from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
@@ -27,6 +22,11 @@ from sglang.srt.function_call.utils import (
     localize_root_refs,
 )
 from sglang.srt.utils.json_response import loads_json
+
+if TYPE_CHECKING:
+    from xgrammar import StructuralTag
+
+    from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 
 logger = logging.getLogger(__name__)
 
@@ -482,7 +482,11 @@ class BaseFormatDetector(ABC):
             StructuralTag if this detector supports model-native tags, otherwise None
         """
         structural_tag_name = self.get_structural_tag_name()
-        if not structural_tag_name or get_model_structural_tag is None:
+        if not structural_tag_name:
+            return None
+        try:
+            from xgrammar import get_model_structural_tag
+        except ImportError:
             return None
 
         converted_tools = []
@@ -495,11 +499,16 @@ class BaseFormatDetector(ABC):
                 parameters = function["parameters"]
                 function["parameters"] = localize_root_refs(parameters, parameters)
             converted_tools.append(dumped)
-        converted_tool_choice = (
-            tool_choice.model_dump()
-            if isinstance(tool_choice, ToolChoice)
-            else tool_choice
-        )
+        if isinstance(tool_choice, str):
+            converted_tool_choice = tool_choice
+        else:
+            from sglang.srt.entrypoints.openai.protocol import ToolChoice
+
+            converted_tool_choice = (
+                tool_choice.model_dump()
+                if isinstance(tool_choice, ToolChoice)
+                else tool_choice
+            )
         return get_model_structural_tag(
             model=structural_tag_name,
             tools=converted_tools,
@@ -607,3 +616,16 @@ class InvokeFormatDetector(BaseFormatDetector):
                     "invalid tool call for %s dropped", fname
                 )
         return res
+
+
+def __getattr__(name: str):
+    if name in ("StructuralTag", "get_model_structural_tag"):
+        try:
+            from xgrammar import StructuralTag, get_model_structural_tag
+        except ImportError:
+            StructuralTag = Any
+            get_model_structural_tag = None
+        globals()["StructuralTag"] = StructuralTag
+        globals()["get_model_structural_tag"] = get_model_structural_tag
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

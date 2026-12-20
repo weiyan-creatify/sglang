@@ -2714,7 +2714,7 @@ def _tag_groups_for_flashinfer_allreduce_only():
     # (e.g. _ATTN_TP is _MOE_EP is _TP at tp=4, ep=4) either workspace spans the
     # same peers and is correct, so we just pick one deterministically.
     for group, hint in ((moe_group, "moe"), (_ATTN_TP, "attn_tp")):
-        if group is not None:
+        if group is not None and group.world_size > 1:
             group._fi_workspace_hint = hint
 
 
@@ -3120,12 +3120,34 @@ def initialize_model_parallel(
     )
     attn_tp_size = derived_widths["attn_tp_size"]
 
+    # Build the singleton group once and reuse it for every size-1 parallel
+    # dimension (PP=1, CP=1, MoE-DP=1, etc.) to avoid creating dozens of
+    # redundant collective process groups during multi-GPU startup.
+    global _SELF_PP
+    if _SELF_PP is None:
+        if world_size == 1 and not (recovered_rank or rank_offset > 0):
+            _SELF_PP = _TP
+        else:
+            _SELF_PP = init_model_parallel_group(
+                [[r] for r in range(world_size)],
+                get_world_group().local_rank,
+                backend,
+                use_custom_allreduce=False,
+                group_name="self_pp",
+                recovered_rank=recovered_rank,
+                rank_offset=rank_offset,
+                max_world_size=max_world_size,
+            )
+    can_reuse_singleton = not (recovered_rank or rank_offset > 0)
+
     global _ATTN_CP
     assert _ATTN_CP is None, (
         "attention context model parallel group is already initialized"
     )
     if attn_cp_size == tensor_model_parallel_size:
         _ATTN_CP = _TP
+    elif attn_cp_size == 1 and can_reuse_singleton:
+        _ATTN_CP = _SELF_PP
     else:
         group_ranks = []
         for tp_group_idx in range(num_tensor_model_parallel_groups):
@@ -3160,6 +3182,8 @@ def initialize_model_parallel(
     )
     if attn_tp_size == tensor_model_parallel_size:
         _ATTN_TP = _TP
+    elif attn_tp_size == 1 and can_reuse_singleton:
+        _ATTN_TP = _SELF_PP
     else:
         group_ranks = []
         for tp_group_idx in range(num_tensor_model_parallel_groups):
@@ -3288,6 +3312,8 @@ def initialize_model_parallel(
         _MOE_DP = _ATTN_CP
     elif moe_dp_size == tensor_model_parallel_size:
         _MOE_DP = _TP
+    elif moe_dp_size == 1 and can_reuse_singleton:
+        _MOE_DP = _SELF_PP
     else:
         group_ranks = []
         for tp_group_idx in range(num_tensor_model_parallel_groups):
@@ -3313,6 +3339,8 @@ def initialize_model_parallel(
     # NPU requires a standalone group for MOE expert parallelism
     if moe_ep_size == tensor_model_parallel_size and not _is_npu:
         _MOE_EP = _TP
+    elif moe_ep_size == 1 and not _is_npu and can_reuse_singleton:
+        _MOE_EP = _SELF_PP
     else:
         group_ranks = []
         for tp_group_idx in range(num_tensor_model_parallel_groups):
@@ -3342,6 +3370,8 @@ def initialize_model_parallel(
     assert _MOE_TP is None, "expert model parallel group is already initialized"
     if moe_tp_size == tensor_model_parallel_size:
         _MOE_TP = _TP
+    elif moe_tp_size == 1 and can_reuse_singleton:
+        _MOE_TP = _SELF_PP
     else:
         group_ranks = []
         for tp_group_idx in range(num_tensor_model_parallel_groups):
@@ -3372,34 +3402,22 @@ def initialize_model_parallel(
     num_pipeline_model_parallel_groups: int = world_size // pipeline_model_parallel_size
     global _PP
     assert _PP is None, "pipeline model parallel group is already initialized"
-    group_ranks = []
-    for pp_group_idx in range(num_pipeline_model_parallel_groups):
-        ranks = list(
-            range(pp_group_idx, world_size, num_pipeline_model_parallel_groups)
-        )
-        group_ranks.append(ranks)
-    # pipeline parallel does not need custom allreduce
-    _PP = init_model_parallel_group(
-        group_ranks,
-        get_world_group().local_rank,
-        backend,
-        use_custom_allreduce=False,
-        group_name="pp",
-        recovered_rank=recovered_rank,
-        rank_offset=rank_offset,
-        max_world_size=max_world_size,
-    )
-
-    # The one-layer draft uses a singleton PP group; every rank creates all groups
-    # because new_group is collective.
-    global _SELF_PP
-    if _SELF_PP is None:
-        _SELF_PP = init_model_parallel_group(
-            [[r] for r in range(world_size)],
+    if pipeline_model_parallel_size == 1 and can_reuse_singleton:
+        _PP = _SELF_PP
+    else:
+        group_ranks = []
+        for pp_group_idx in range(num_pipeline_model_parallel_groups):
+            ranks = list(
+                range(pp_group_idx, world_size, num_pipeline_model_parallel_groups)
+            )
+            group_ranks.append(ranks)
+        # pipeline parallel does not need custom allreduce
+        _PP = init_model_parallel_group(
+            group_ranks,
             get_world_group().local_rank,
             backend,
             use_custom_allreduce=False,
-            group_name="self_pp",
+            group_name="pp",
             recovered_rank=recovered_rank,
             # A joiner's world_size is local, so singletons would miss its global rank.
             rank_offset=rank_offset,
@@ -3709,7 +3727,7 @@ def destroy_model_parallel():
         dwdp_mgr.cleanup()
         set_global_dwdp_manager(None)
 
-    global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
+    global _SHARED_EXPERTS_TP, _TP, _PP, _SELF_PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
     global _ATTN_CP, _ATTN_TP, _LM_HEAD_VP, _DP_LANE
     _destroy_groups_once(
         _SHARED_EXPERTS_TP,
@@ -3723,9 +3741,11 @@ def destroy_model_parallel():
         _ATTN_TP,
         _DP_LANE,
         _LM_HEAD_VP,
+        _SELF_PP,
     )
-    _SHARED_EXPERTS_TP = _TP = _PP = _DCP = _LM_HEAD_VP = None
+    _SHARED_EXPERTS_TP = _TP = _PP = _SELF_PP = _DCP = _LM_HEAD_VP = None
     _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = _DP_LANE = None
+    _SAME_NODE_CACHE.clear()
 
 
 def _destroy_groups_once(*groups: Optional[GroupCoordinator]) -> None:
@@ -3744,6 +3764,7 @@ def destroy_distributed_environment():
         _WORLD.destroy()
     _WORLD = None
     _MODEL_PARALLEL_GROUP_TIMEOUT = None
+    _SAME_NODE_CACHE.clear()
     if torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
 
@@ -3828,6 +3849,9 @@ def cleanup_dist_env_and_memory(shutdown_ray: bool = False):
             torch.musa.empty_cache()
 
 
+_SAME_NODE_CACHE: Dict[Tuple[str, int], List[bool]] = {}
+
+
 def in_the_same_node_as(pg: ProcessGroup, source_rank: int = 0) -> List[bool]:
     """
     This is a collective operation that returns if each rank is in the same node
@@ -3840,6 +3864,13 @@ def in_the_same_node_as(pg: ProcessGroup, source_rank: int = 0) -> List[bool]:
     # local rank inside the group
     rank = torch.distributed.get_rank(group=pg)
     world_size = torch.distributed.get_world_size(group=pg)
+    if world_size == 1:
+        return [True]
+
+    group_name = getattr(pg, "group_name", None)
+    cache_key = (group_name, source_rank) if group_name is not None else None
+    if cache_key is not None and cache_key in _SAME_NODE_CACHE:
+        return list(_SAME_NODE_CACHE[cache_key])
 
     # local tensor in each process to store the result
     is_in_the_same_node = torch.tensor(
@@ -3895,7 +3926,10 @@ def in_the_same_node_as(pg: ProcessGroup, source_rank: int = 0) -> List[bool]:
             shm.unlink()
     torch.distributed.all_reduce(is_in_the_same_node, group=pg)
 
-    return [x == 1 for x in is_in_the_same_node.tolist()]
+    result = [x == 1 for x in is_in_the_same_node.tolist()]
+    if cache_key is not None:
+        _SAME_NODE_CACHE[cache_key] = result
+    return list(result)
 
 
 vllm_get_pp_group = None

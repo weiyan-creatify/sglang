@@ -1,23 +1,25 @@
+from __future__ import annotations
+
 import logging
 import threading
 import time
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 import torch.distributed as dist
-import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import PlainTextResponse
 
 from sglang.srt.distributed.parallel_state import get_world_group
-from sglang.srt.observability.trace import fastapi_telemetry_disabled_kwargs
+
+if TYPE_CHECKING:
+    import uvicorn
+    from fastapi import FastAPI
 
 logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_SECONDS = 1.0
 LOG_INTERVAL_SECONDS = 10.0
 
-_instance: Optional["_GatedLaunchServer"] = None
+_instance: Optional[_GatedLaunchServer] = None
 
 
 def maybe_wait_for_gated_launch(*, host: str, port: Optional[int]) -> None:
@@ -38,7 +40,7 @@ def maybe_wait_for_gated_launch(*, host: str, port: Optional[int]) -> None:
     logger.info(f"Gated launch activated. elapsed={time.perf_counter() - tic:.2f} s")
 
 
-def _wait_until_activated(*, world_group, server: "_GatedLaunchServer") -> None:
+def _wait_until_activated(*, world_group, server: _GatedLaunchServer) -> None:
     activated = torch.zeros(1, dtype=torch.int32)
     started_at = time.perf_counter()
     next_log_at = started_at + LOG_INTERVAL_SECONDS
@@ -73,6 +75,8 @@ class _GatedLaunchServer:
         self._thread: Optional[threading.Thread] = None
 
     def serve(self, *, host: str, port: int) -> None:
+        import uvicorn
+
         config = uvicorn.Config(
             _build_app(self), host=host, port=port, log_level="warning"
         )
@@ -83,6 +87,11 @@ class _GatedLaunchServer:
 
 
 def _build_app(server: _GatedLaunchServer) -> FastAPI:
+    from fastapi import FastAPI
+    from fastapi.responses import PlainTextResponse
+
+    from sglang.srt.observability.trace import fastapi_telemetry_disabled_kwargs
+
     app = FastAPI(**fastapi_telemetry_disabled_kwargs())
 
     @app.get("/health")

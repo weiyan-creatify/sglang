@@ -80,7 +80,6 @@ from sglang.srt.configs.nemotron_decision import (
     validate_packed_decision_request,
 )
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX, is_health_check_request
-from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
 from sglang.srt.elastic_ep.topology import (
@@ -188,7 +187,7 @@ from sglang.srt.managers.utils import (
     truncate_input_ids,
 )
 from sglang.srt.mem_cache.events import attach_mm_routing_labels
-from sglang.srt.model_executor.forward_batch_info import (
+from sglang.srt.model_executor.forward_mode import (
     get_server_return_hidden_states_mode,
 )
 from sglang.srt.multimodal.media_budget import media_budget
@@ -1300,6 +1299,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if get_disagg().language_only:
             from sglang.srt.disaggregation.encoder.receiver import (
                 EncoderBootstrapServer,
+                create_mm_receiver,
             )
 
             # Shared mutable URL list: the bootstrap server appends / removes

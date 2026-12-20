@@ -22,7 +22,6 @@ import copy
 import dataclasses
 import errno
 import inspect
-import ipaddress
 import logging
 import os
 import signal
@@ -103,6 +102,7 @@ from sglang.srt.entrypoints.engine import (
     init_tokenizer_manager,
     node_hosts_rust_server,
 )
+from sglang.srt.entrypoints.engine import reserve_http_socket as _reserve_http_socket
 from sglang.srt.entrypoints.ollama.protocol import (
     OllamaChatRequest,
     OllamaGenerateRequest,
@@ -160,7 +160,6 @@ from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.lora.lora_registry import LoRARef
-from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.io_struct import (
     AttachHiCacheStorageReqInput,
     BeginWeightUpdateReqInput,
@@ -208,7 +207,10 @@ from sglang.srt.managers.multi_tokenizer_mixin import (
     read_from_shared_memory,
     write_data_for_multi_tokenizer,
 )
-from sglang.srt.managers.scheduler import run_scheduler_process
+from sglang.srt.managers.scheduler_entry import (
+    run_detokenizer_process,
+    run_scheduler_process,
+)
 from sglang.srt.managers.tokenizer_manager import (
     ServerStatus,
     TokenizerManager,
@@ -866,7 +868,13 @@ async def health_generate(request: Request) -> Response:
     # As long as we receive any response from the detokenizer/scheduler, we consider the server is healthy.
     tic = time.time()
     while time.time() < tic + HEALTH_CHECK_TIMEOUT:
-        await asyncio.sleep(1)
+        if task.done():
+            await asyncio.sleep(1)
+        else:
+            # Answer as soon as this request's own token arrives, instead of at
+            # the next full second; still look every second for a response to
+            # anyone else, which is what a busy server gives.
+            await asyncio.wait({task}, timeout=1)
         if _global_state.tokenizer_manager.last_receive_tstamp > tic:
             task.cancel()
             _global_state.tokenizer_manager.finish_health_check(rid)
@@ -2695,10 +2703,12 @@ def _execute_server_warmup(server_args: ServerArgs):
 
     ssl_verify = ssl_verify_of(server_args)
 
-    # Wait until the server is launched
+    # Wait until the server is launched. Poll often: this runs once the
+    # scheduler is ready, so every idle interval here delays readiness.
     success = False
-    for _ in range(120):
-        time.sleep(1)
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
         try:
             res = requests.get(
                 url + "/model_info", timeout=5, headers=headers, verify=ssl_verify
@@ -3282,41 +3292,6 @@ def _limit_tokenizer_intra_op_threads() -> None:
     logger.info("Tokenizer process: %d torch intra-op threads.", threads)
 
 
-def _reserve_http_socket(server_args: ServerArgs) -> Optional[socket.socket]:
-    """Bind host:port before the model load, for the HTTP server to listen on.
-
-    connect() never picks an explicitly bound port as its source port, so the
-    load cannot take it; until uvicorn listens, clients are refused at once.
-    """
-    if server_args.node_rank >= 1 or envs.SGLANG_RUST_SERVER.get():
-        # Those serve host:port from another process.
-        return None
-    try:
-        version = ipaddress.ip_address(server_args.host).version
-    except ValueError:
-        # uvicorn binds every address a host name resolves to.
-        return None
-
-    family = socket.AF_INET6 if version == 6 else socket.AF_INET
-    sock = socket.socket(family=family)
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        if family == socket.AF_INET6 and server_args.tokenizer_worker_num == 1:
-            # uvloop's create_server sets it; uvicorn's worker listener does not.
-            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-        sock.bind((server_args.host, server_args.port))
-    except OSError as error:
-        sock.close()
-        # The port may still free up during the load, so the server's own bind
-        # decides, as before.
-        logger.warning(
-            f"Could not reserve {server_args.host}:{server_args.port} for the HTTP "
-            f"server: {error}"
-        )
-        return None
-    return sock
-
-
 def _reserved_sockets(
     config: uvicorn.Config, reserved_socket: Optional[socket.socket]
 ) -> Optional[List[socket.socket]]:
@@ -3594,6 +3569,79 @@ def _setup_and_run_http_server(
             metrics_stack.close()
 
 
+def _run_launched_server(
+    server_args: ServerArgs,
+    tokenizer_manager,
+    template_manager,
+    port_args: PortArgs,
+    scheduler_init_result,
+    subprocess_watchdog: Optional[SubprocessWatchdog],
+    execute_warmup_func: Callable = _execute_server_warmup,
+    launch_callback: Optional[Callable[[], None]] = None,
+    reserved_socket: Optional[socket.socket] = None,
+    reserved_metrics_socket: Optional[socket.socket] = None,
+):
+    if get_parallel().node_rank >= 1:
+        # _launch_subprocesses already blocked until the schedulers exited.
+        return
+
+    if envs.SGLANG_RUST_SERVER.get():
+        # The Rust server serves api-server, tokenizer, and detokenizer, so the
+        # main process has no Python HTTP server / tokenizer manager to run.
+        # Each Rust listener runs its own startup warmup and keeps /health at
+        # 503 until it succeeds, so the main process does not warm up here. A
+        # failed warmup signals this process as a crashed scheduler does.
+        from sglang.srt.rust_server.server import drain_notify_name
+        from sglang.srt.rust_server.shutdown import RustServerSigtermDrain
+
+        drain = None
+        # Without a local listener (the DP controller starts the schedulers),
+        # SIGTERM keeps its previous effect. Installed before the sidecar
+        # block, so SIGTERM stops the sidecar first and then reaches the drain.
+        if scheduler_init_result.rust_listener_procs:
+            drain = RustServerSigtermDrain(
+                scheduler_init_result.scheduler_procs,
+                scheduler_init_result.rust_listener_procs,
+                subprocess_watchdog,
+                drain_notify_name(port_args.instance_id),
+            )
+            drain.install()
+        # Every listener is bound before its scheduler reports ready, so the
+        # sidecar can connect at once.
+        obs = get_observability()
+        with ExitStack() as metrics_stack:
+            if obs.enable_metrics and obs.metrics_server_port is not None:
+                metrics_sock = reserved_metrics_socket
+                reserved_metrics_socket = None
+                metrics_stack.enter_context(
+                    dedicated_metrics_server(
+                        get_serving().host,
+                        obs.metrics_server_port,
+                        reserved_socket=metrics_sock,
+                    )
+                )
+            with rust_server_sidecar(node_hosts_rust_server()):
+                if launch_callback is not None:
+                    launch_callback()
+                if drain is not None:
+                    drain.wait()
+                else:
+                    scheduler_init_result.block_until_scheduler_exits()
+    else:
+        _setup_and_run_http_server(
+            server_args,
+            tokenizer_manager,
+            template_manager,
+            port_args,
+            scheduler_init_result.scheduler_infos,
+            subprocess_watchdog,
+            execute_warmup_func=execute_warmup_func,
+            launch_callback=launch_callback,
+            reserved_socket=reserved_socket,
+            reserved_metrics_socket=reserved_metrics_socket,
+        )
+
+
 def launch_server(
     server_args: ServerArgs,
     init_tokenizer_manager_func: Callable = init_tokenizer_manager,
@@ -3637,65 +3685,18 @@ def launch_server(
         )
         reserved_metrics_socket = scheduler_init_result.reserved_metrics_socket
 
-        if get_parallel().node_rank >= 1:
-            # _launch_subprocesses already blocked until the schedulers exited.
-            return
-
-        if envs.SGLANG_RUST_SERVER.get():
-            # The Rust server serves api-server, tokenizer, and detokenizer, so the
-            # main process has no Python HTTP server / tokenizer manager to run.
-            # Each Rust listener runs its own startup warmup and keeps /health at
-            # 503 until it succeeds, so the main process does not warm up here. A
-            # failed warmup signals this process as a crashed scheduler does.
-            from sglang.srt.rust_server.server import drain_notify_name
-            from sglang.srt.rust_server.shutdown import RustServerSigtermDrain
-
-            drain = None
-            # Without a local listener (the DP controller starts the schedulers),
-            # SIGTERM keeps its previous effect. Installed before the sidecar
-            # block, so SIGTERM stops the sidecar first and then reaches the drain.
-            if scheduler_init_result.rust_listener_procs:
-                drain = RustServerSigtermDrain(
-                    scheduler_init_result.scheduler_procs,
-                    scheduler_init_result.rust_listener_procs,
-                    subprocess_watchdog,
-                    drain_notify_name(port_args.instance_id),
-                )
-                drain.install()
-            # Every listener is bound before its scheduler reports ready, so the
-            # sidecar can connect at once.
-            obs = get_observability()
-            with ExitStack() as metrics_stack:
-                if obs.enable_metrics and obs.metrics_server_port is not None:
-                    metrics_sock = reserved_metrics_socket
-                    reserved_metrics_socket = None
-                    metrics_stack.enter_context(
-                        dedicated_metrics_server(
-                            get_serving().host,
-                            obs.metrics_server_port,
-                            reserved_socket=metrics_sock,
-                        )
-                    )
-                with rust_server_sidecar(node_hosts_rust_server()):
-                    if launch_callback is not None:
-                        launch_callback()
-                    if drain is not None:
-                        drain.wait()
-                    else:
-                        scheduler_init_result.block_until_scheduler_exits()
-        else:
-            _setup_and_run_http_server(
-                server_args,
-                tokenizer_manager,
-                template_manager,
-                port_args,
-                scheduler_init_result.scheduler_infos,
-                subprocess_watchdog,
-                execute_warmup_func=execute_warmup_func,
-                launch_callback=launch_callback,
-                reserved_socket=reserved_socket,
-                reserved_metrics_socket=reserved_metrics_socket,
-            )
+        _run_launched_server(
+            server_args=server_args,
+            tokenizer_manager=tokenizer_manager,
+            template_manager=template_manager,
+            port_args=port_args,
+            scheduler_init_result=scheduler_init_result,
+            subprocess_watchdog=subprocess_watchdog,
+            execute_warmup_func=execute_warmup_func,
+            launch_callback=launch_callback,
+            reserved_socket=reserved_socket,
+            reserved_metrics_socket=reserved_metrics_socket,
+        )
     finally:
         if reserved_socket is not None:
             reserved_socket.close()

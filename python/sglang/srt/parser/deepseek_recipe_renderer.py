@@ -176,6 +176,30 @@ def _error_message(body: Any) -> str:
         return str(body)
 
 
+# The last tokenizer converted to recipe's own form: (tokenizer, its vocabulary
+# size then, recipe's copy).
+_recipe_tokenizer_cache: Optional[tuple[Any, int, Any]] = None
+
+
+def _recipe_tokenizer(recipe: ModuleType, tokenizer: Any) -> Any:
+    """Recipe's copy of the checkpoint tokenizer.
+
+    A server builds a `DeepSeekRecipe` per chat serving object (chat, tokenize,
+    responses), all from the one tokenizer; serializing and parsing that again
+    for each was most of their construction time.
+    """
+    global _recipe_tokenizer_cache
+    vocab_size = tokenizer.get_vocab_size(with_added_tokens=True)
+    cached = _recipe_tokenizer_cache
+    if cached is None or cached[0] is not tokenizer or cached[1] != vocab_size:
+        cached = _recipe_tokenizer_cache = (
+            tokenizer,
+            vocab_size,
+            recipe.Tokenizer.from_str(tokenizer.to_str()),
+        )
+    return cached[2]
+
+
 class DeepSeekRecipe:
     """`tokenizer` is the checkpoint's `tokenizers.Tokenizer`; recipe encodes prompts
     with its own copy of it, and the SGLang extensions splice ids from the original."""
@@ -208,7 +232,7 @@ class DeepSeekRecipe:
         else:
             encoding = recipe.DeepseekV41Encoding()
             self.model_version = recipe.ModelVersion.DeepseekV41Flash
-        self.tokenizer = recipe.Tokenizer.from_str(tokenizer.to_str())
+        self.tokenizer = _recipe_tokenizer(recipe, tokenizer)
         self._encoding = encoding.with_special_tokens(
             self.special_tokens
         ).with_tokenizer(self.tokenizer)

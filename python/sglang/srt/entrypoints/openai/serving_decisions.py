@@ -27,7 +27,7 @@ from sglang.srt.entrypoints.openai.serving_base import (
     OpenAIServingBase,
     request_chat_template_error,
 )
-from sglang.srt.entrypoints.openai.serving_chat import _CHAT_TEMPLATE_CLIENT_ERRORS
+from sglang.srt.entrypoints.openai.serving_chat import _is_chat_template_client_error
 from sglang.srt.entrypoints.systemone.nemotron_decision import create_decision_encoder
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
@@ -427,7 +427,9 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 add_generation_prompt=True,
                 **chat_template_kwargs,
             )
-        except _CHAT_TEMPLATE_CLIENT_ERRORS as e:
+        except Exception as e:
+            if not _is_chat_template_client_error(e):
+                raise
             raise ValueError(f"the chat template failed: {e}") from e
 
     def _render_reply(
@@ -442,7 +444,9 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 tokenize=False,
                 **chat_template_kwargs,
             )
-        except _CHAT_TEMPLATE_CLIENT_ERRORS:
+        except Exception as e:
+            if not _is_chat_template_client_error(e):
+                raise
             # The generation prompt checks above still apply.
             return None
 

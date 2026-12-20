@@ -20,11 +20,10 @@ import functools
 import json
 import logging
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 
-from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.environ import ToolStrictLevel, envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
@@ -51,6 +50,9 @@ from sglang.srt.parser.chat_parsing.response_templates import (
     ResponseTemplateField,
     load_response_template,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.entrypoints.openai.protocol import Tool
 
 logger = logging.getLogger(__name__)
 

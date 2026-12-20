@@ -47,6 +47,7 @@ from .tokenizer import (
     _fix_added_tokens_encoding,
     _fix_v5_add_bos_eos_token,
     get_tokenizer,
+    get_worker_tokenizer,
 )
 
 __all__ = [
@@ -66,5 +67,6 @@ __all__ = [
     "get_rope_config",
     "get_tokenizer",
     "get_tokenizer_from_processor",
+    "get_worker_tokenizer",
     "normalize_rope_scaling_compat",
 ]

@@ -915,6 +915,10 @@ class DefaultModelLoader(BaseModelLoader):
             configured_prefetch = get_model().weight_loader_prefetch_checkpoints
             if configured_prefetch is None:
                 configured_prefetch = should_auto_prefetch_checkpoints(hf_weights_files)
+            configured_prefetch = (
+                bool(configured_prefetch)
+                and not envs.SGLANG_CHECKPOINT_PREFETCH_STARTED.get()
+            )
             start_iterator_prefetch = (
                 configured_prefetch and not startup_prefetch_started
             )
@@ -1065,7 +1069,6 @@ class DefaultModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         model: nn.Module,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
-
         primary_weights = DefaultModelLoader.Source.init_new(model_config, model)
         yield from self._get_weights_iterator(primary_weights)
 
@@ -1335,7 +1338,6 @@ class DefaultModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
-
         if hasattr(model_config, "modelopt_quant") and model_config.modelopt_quant:
             # Load base model using shared method
             model = self._load_modelopt_base_model(model_config)
@@ -1828,7 +1830,6 @@ class DummyModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
-
         if envs.SGLANG_CPU_QUANTIZATION.get():
             return load_model_with_cpu_quantization(
                 self, model_config=model_config, device_config=device_config
@@ -3595,7 +3596,6 @@ class GGUFModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
-
         from sglang.srt.hf_transformers.dflash_gguf import (
             is_plain_dflash_gguf,
             plain_dflash_gguf_weights,
@@ -3968,7 +3968,6 @@ class RemoteModelLoader(BaseModelLoader):
     def _load_model_from_remote_fs(
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig
     ) -> nn.Module:
-
         target_device = torch.device(device_config.device)
         with set_default_torch_dtype(model_config.dtype):
             _load_validated_weights(model, self._get_weights_iterator_fs(client))
@@ -4080,7 +4079,6 @@ class IncModelLoader(DefaultModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
-
         logger.info("IncModelLoader: Loading model...")
 
         # Check if model is already quantized
@@ -4352,7 +4350,6 @@ class ModelOptModelLoader(DefaultModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
-
         logger.info("ModelOptModelLoader: Loading base model...")
 
         # Store the original model path for tokenizer export
@@ -4646,7 +4643,6 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         model_config: ModelConfig,
         model: nn.Module,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
-
         sources = [self.Source.init_new(model_config, model)]
         sources.extend(
             cast(
@@ -4673,7 +4669,6 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
-
         if hasattr(model_config, "modelopt_quant") and model_config.modelopt_quant:
             # Load base model using shared method
             raise NotImplementedError(

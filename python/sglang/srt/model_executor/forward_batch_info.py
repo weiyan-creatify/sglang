@@ -67,7 +67,11 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.model_executor.forward_batch_deepseek_mha_mixin import (
     ForwardBatchDeepSeekMHAMixin,
 )
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.forward_mode import (
+    CaptureHiddenMode,
+    ForwardMode,
+    get_server_return_hidden_states_mode,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -323,16 +327,6 @@ def input_candidate_selectors(batch: ScheduleBatch) -> Optional[List[Optional[An
         return None
     selectors = [req.logprob.input_candidate_selector for req in batch.reqs]
     return selectors if any(s is not None for s in selectors) else None
-
-
-def get_server_return_hidden_states_mode() -> CaptureHiddenMode:
-    features = get_exec().features
-    mode = features.return_hidden_states_mode
-    if mode == "last":
-        return CaptureHiddenMode.LAST
-    if mode == "full" or features.enable_return_hidden_states:
-        return CaptureHiddenMode.FULL
-    return CaptureHiddenMode.NULL
 
 
 def get_required_capture_hidden_mode(

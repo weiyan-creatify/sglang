@@ -30,8 +30,8 @@ from sglang.srt.dllm.overlap import run_overlap as run_dllm_overlap
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
-    get_tokenizer,
     get_tokenizer_from_processor,
+    get_worker_tokenizer,
 )
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
@@ -378,7 +378,7 @@ class TpModelWorker(BaseTpWorker):
                 )
                 self.tokenizer = get_tokenizer_from_processor(self.processor)
             else:
-                self.tokenizer = get_tokenizer(
+                self.tokenizer = get_worker_tokenizer(
                     get_serving().tokenizer_path,
                     tokenizer_mode=get_serving().tokenizer_mode,
                     trust_remote_code=get_model().trust_remote_code,

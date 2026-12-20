@@ -211,6 +211,30 @@ def _auto_tokenizer_from_pretrained(tokenizer_name, *args, **common_kwargs):
         raise
 
 
+def _declares_tokenizers_backend(tokenizer_name, **kwargs) -> bool:
+    """Whether tokenizer_config.json names the generic backend as its class.
+
+    ``PreTrainedTokenizerFast`` is ``TokenizersBackend`` in transformers v5, so
+    for such a checkpoint the generic class is what it asks for, and loading it
+    again some other way returns the same thing.
+    """
+    import transformers
+
+    try:
+        revision = kwargs.get("revision") or kwargs.get("tokenizer_revision")
+        config_file = _resolve_local_or_cached_file(
+            tokenizer_name, "tokenizer_config.json", revision
+        )
+        with open(config_file) as f:
+            tok_class_name = json.load(f).get("tokenizer_class")
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not tok_class_name:
+        return False
+    tok_cls = getattr(transformers, tok_class_name, None)
+    return tok_cls is not None and tok_cls.__name__ == _TOKENIZERS_BACKEND
+
+
 def _resolve_tokenizers_backend(tokenizer_name, *args, **common_kwargs):
     """Resolve generic ``TokenizersBackend`` to a proper tokenizer class.
 
@@ -643,6 +667,7 @@ def get_tokenizer(
             elif (
                 type(tokenizer).__name__ == _TOKENIZERS_BACKEND
                 and tokenizer_backend != "fastokens"
+                and not _declares_tokenizers_backend(tokenizer_name, **common_kwargs)
             ):
                 tokenizer = _resolve_tokenizers_backend(
                     tokenizer_name, *args, **common_kwargs
@@ -673,6 +698,25 @@ def get_tokenizer(
         raise
 
     return _load_ergo_tokenizer(tokenizer_name, kwargs)
+
+
+# (request, tokenizer) of the last `get_worker_tokenizer` call
+_worker_tokenizer: Optional[tuple] = None
+
+
+def get_worker_tokenizer(tokenizer_name: str, **kwargs):
+    """`get_tokenizer`, loaded once per process for the scheduler and its model worker.
+
+    Both hold the tokenizer read-only. Callers that modify their tokenizer, such as
+    the chat template manager, keep calling `get_tokenizer`. Only the last request
+    is kept, so a tokenizer loaded ahead of the arguments under other options
+    does not stay in memory.
+    """
+    global _worker_tokenizer
+    request = (tokenizer_name, tuple(sorted(kwargs.items())))
+    if _worker_tokenizer is None or _worker_tokenizer[0] != request:
+        _worker_tokenizer = (request, get_tokenizer(tokenizer_name, **kwargs))
+    return _worker_tokenizer[1]
 
 
 # ---------------------------------------------------------------------------

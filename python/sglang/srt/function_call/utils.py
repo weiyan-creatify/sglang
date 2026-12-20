@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import ast
 import json
 import logging
@@ -7,7 +9,17 @@ import warnings
 from copy import deepcopy
 from json import JSONDecodeError, JSONDecoder
 from json.decoder import WHITESPACE
-from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Literal,
+    Optional,
+    Tuple,
+    Union,
+)
 from urllib.parse import unquote
 
 import partial_json_parser
@@ -16,8 +28,10 @@ from partial_json_parser.core.options import Allow
 from pydantic import BaseModel
 from referencing import Registry
 
-from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.utils.json_response import loads_json
+
+if TYPE_CHECKING:
+    from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 
 logger = logging.getLogger(__name__)
 
@@ -750,25 +764,7 @@ def get_json_schema_constraint(
         JSON schema dict, or None if no valid tools found
     """
 
-    if isinstance(tool_choice, ToolChoice):
-        # For specific function choice, return the user's parameters schema directly
-        fn_name = tool_choice.function.name
-        for tool in tools:
-            if tool.function.name == fn_name:
-                schema = {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": _get_tool_schema(tool),
-                }
-                if not parallel_tool_calls:
-                    schema["maxItems"] = 1
-                for key in ("$defs", "definitions"):
-                    tool_defs = _get_tool_schema_defs([tool], key=key)
-                    if tool_defs:
-                        schema[key] = tool_defs
-                return schema
-        return None
-    elif tool_choice == "required":
+    if tool_choice == "required":
         json_schema = {
             "type": "array",
             "minItems": 1,
@@ -783,6 +779,28 @@ def get_json_schema_constraint(
         if json_schema_defs:
             json_schema["$defs"] = json_schema_defs
         return json_schema
+
+    if not isinstance(tool_choice, str):
+        from sglang.srt.entrypoints.openai.protocol import ToolChoice
+
+        if isinstance(tool_choice, ToolChoice):
+            # For specific function choice, return the user's parameters schema directly
+            fn_name = tool_choice.function.name
+            for tool in tools:
+                if tool.function.name == fn_name:
+                    schema = {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": _get_tool_schema(tool),
+                    }
+                    if not parallel_tool_calls:
+                        schema["maxItems"] = 1
+                    for key in ("$defs", "definitions"):
+                        tool_defs = _get_tool_schema_defs([tool], key=key)
+                        if tool_defs:
+                            schema[key] = tool_defs
+                    return schema
+            return None
 
     return None
 

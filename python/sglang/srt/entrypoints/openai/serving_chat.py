@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import logging
+import sys
 import time
 import uuid
 from collections import OrderedDict
@@ -36,17 +37,25 @@ import meteorjson
 import msgspec
 from fastapi import HTTPException, Request
 
-try:
-    from mistral_common.exceptions import MistralCommonException
-
-    _MISTRAL_COMMON_ERRORS: tuple[type[BaseException], ...] = (MistralCommonException,)
-except ImportError:
-    _MISTRAL_COMMON_ERRORS = ()
-
 _CHAT_TEMPLATE_CLIENT_ERRORS: tuple[type[BaseException], ...] = (
     jinja2.TemplateError,
     TypeError,
-) + _MISTRAL_COMMON_ERRORS
+)
+
+
+def _is_chat_template_client_error(exc: BaseException) -> bool:
+    """Return True for chat-template client errors without eagerly importing
+    ``mistral_common`` (which pulls in ``cv2`` and ``libopenblas``)."""
+    if isinstance(exc, _CHAT_TEMPLATE_CLIENT_ERRORS):
+        return True
+    mc_exc_mod = sys.modules.get("mistral_common.exceptions")
+    if mc_exc_mod is not None:
+        mc_err = getattr(mc_exc_mod, "MistralCommonException", None)
+        if mc_err is not None and isinstance(exc, mc_err):
+            return True
+    return False
+
+
 from fastapi.responses import Response, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
@@ -2575,7 +2584,6 @@ class OpenAIServingChat(OpenAIServingBase):
         request: ChatCompletionRequest,
         raw_request: Request = None,
     ) -> tuple[GenerateReqInput, ChatCompletionRequest]:
-
         # Header-based opt-in (same rationale as request_headers.py).
         if raw_request is not None and not request.return_input_ids_in_sglext:
             if raw_request.headers.get("x-sglext-return-input-ids") == "1":
@@ -3858,7 +3866,9 @@ class OpenAIServingChat(OpenAIServingBase):
                         use_cache=is_multimodal and not uses_image_placeholders,
                         add_generation_prompt=add_generation_prompt is not False,
                     )
-                except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
+                except Exception as template_error:
+                    if not _is_chat_template_client_error(template_error):
+                        raise
                     # Template errors (e.g., from raise_exception in Jinja templates)
                     # and TypeError (e.g., tojson filter on Jinja2 Undefined variables)
                     # should be treated as client errors (400 BadRequest)

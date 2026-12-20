@@ -86,7 +86,6 @@ from sglang.srt.utils.flatten import (
     RaggedPairColumns,
     is_prompt_column_name,
 )
-from sglang.srt.utils.json_response import ORJSON_RESPONSE_OPTIONS
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 if TYPE_CHECKING:
@@ -1518,6 +1517,8 @@ class RustServer:
         model's values never fail the scheduler step."""
         if not customized_info:
             return b""
+        from sglang.srt.utils.json_response import ORJSON_RESPONSE_OPTIONS
+
         try:
             return meteorjson.dumps(
                 customized_info, option=ORJSON_RESPONSE_OPTIONS, default=str

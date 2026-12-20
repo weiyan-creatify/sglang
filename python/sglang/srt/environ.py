@@ -379,6 +379,9 @@ class Envs:
     #        group at offset (r * k), improving multi-rank I/O concurrency while
     #        keeping access relatively ordered.
     SGLANG_SORT_WEIGHT_FILES = EnvInt(0)
+    # Set internally by `sglang serve` once CLI checkpoint prefetch starts so
+    # DefaultModelLoader does not spawn a second redundant prefetch pass.
+    SGLANG_CHECKPOINT_PREFETCH_STARTED = EnvBool(False)
     SGLANG_DISABLED_MODEL_ARCHS = EnvTuple(tuple())
     # Shard the Qwen4-Exp PLE n-gram embedding within each attention-TP group
     # instead of gathering DP tokens for a global-TP lookup.

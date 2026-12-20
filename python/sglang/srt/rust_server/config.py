@@ -18,10 +18,6 @@ from sglang.srt.entrypoints.server_utils import (
     build_model_info_fields,
     build_server_info,
 )
-from sglang.srt.entrypoints.v1_loads import (
-    _accelerator_name,
-    _num_accelerators_per_dp_rank,
-)
 from sglang.srt.environ import envs
 from sglang.srt.managers.load_snapshot import ShmLoadSnapshotWriter
 from sglang.srt.managers.utils import compute_num_reserved_tokens
@@ -146,6 +142,11 @@ def _build_server_args(
     shm_writer = scheduler.load_snapshot_writer
     if not isinstance(shm_writer, ShmLoadSnapshotWriter):
         shm_writer = None
+    from sglang.srt.entrypoints.v1_loads import (
+        _accelerator_name,
+        _num_accelerators_per_dp_rank,
+    )
+
     return ext.ServerArgs(
         model_path=get_model().model_path,
         served_model_name=get_serving().served_model_name,

@@ -130,3 +130,15 @@ class CaptureHiddenMode(IntEnum):
 
     def __lt__(self, other):
         return self.value < other.value
+
+
+def get_server_return_hidden_states_mode() -> CaptureHiddenMode:
+    from sglang.srt.runtime_context import get_exec
+
+    features = get_exec().features
+    mode = features.return_hidden_states_mode
+    if mode == "last":
+        return CaptureHiddenMode.LAST
+    if mode == "full" or features.enable_return_hidden_states:
+        return CaptureHiddenMode.FULL
+    return CaptureHiddenMode.NULL

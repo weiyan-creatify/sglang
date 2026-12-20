@@ -1,16 +1,15 @@
+from __future__ import annotations
+
 import inspect
 import re
-from typing import Dict, List, Optional, Tuple, Type
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Type
 
 from transformers import PreTrainedTokenizerBase
 
-from sglang.srt.entrypoints.openai.protocol import (
-    JSON_RESPONSE_FORMATS,
-    ChatCompletionMessageContentTextPart,
-    ChatCompletionRequest,
-    ResponsesRequest,
-)
-from sglang.srt.function_call.hunyuan_detector import resolve_hunyuan_tokens
+if TYPE_CHECKING:
+    from sglang.srt.entrypoints.openai.protocol import (
+        ChatCompletionRequest,
+    )
 from sglang.srt.function_call.kimik3_format import (
     MESSAGE_CLOSE,
     RESPONSE_CLOSE,
@@ -574,6 +573,10 @@ class Step5Detector(BaseReasoningFormatDetector):
         force_nonempty_content: bool = False,
     ):
         if isinstance(previous_content, list):
+            from sglang.srt.entrypoints.openai.protocol import (
+                ChatCompletionMessageContentTextPart,
+            )
+
             previous_content = " ".join(
                 part.text
                 for part in previous_content
@@ -1757,6 +1760,8 @@ class HunyuanDetector(BaseReasoningFormatDetector):
         tokenizer=None,
         force_nonempty_content: bool = False,
     ):
+        from sglang.srt.function_call.hunyuan_detector import resolve_hunyuan_tokens
+
         t = resolve_hunyuan_tokens(tokenizer)
         think_open = t["think"]
         think_close = (
@@ -2882,14 +2887,16 @@ class ReasoningParser:
         if force_reasoning is not None:
             kwargs["force_reasoning"] = force_reasoning
 
-        if (
-            request is not None
-            and isinstance(request, ChatCompletionRequest)
-            and request.continue_final_message
-            and request.messages[-1].role == "assistant"
-        ):
-            kwargs["continue_final_message"] = True
-            kwargs["previous_content"] = request.continuation_prefix()
+        if request is not None:
+            from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+            if (
+                isinstance(request, ChatCompletionRequest)
+                and request.continue_final_message
+                and request.messages[-1].role == "assistant"
+            ):
+                kwargs["continue_final_message"] = True
+                kwargs["previous_content"] = request.continuation_prefix()
 
         if chat_template_kwargs.get("force_nonempty_content") is True:
             kwargs["force_nonempty_content"] = True
@@ -2920,7 +2927,8 @@ class ReasoningParser:
                 kwargs["tokenizer"] = tokenizer
 
         if (
-            isinstance(request, ChatCompletionRequest)
+            request is not None
+            and isinstance(request, ChatCompletionRequest)
             and request._prompt_closed_reasoning
             and "prompt_closed_reasoning"
             in inspect.signature(detector_class).parameters
@@ -2931,36 +2939,49 @@ class ReasoningParser:
             sig = inspect.signature(detector_class)
             if "tool_call_parser_active" in sig.parameters:
                 kwargs["tool_call_parser_active"] = True
-        if (
-            isinstance(request, ChatCompletionRequest)
-            and (
-                request.regex is not None
-                or request.ebnf is not None
-                or (
-                    request.response_format is not None
-                    and request.response_format.type in JSON_RESPONSE_FORMATS
-                )
+        if request is not None:
+            from sglang.srt.entrypoints.openai.protocol import (
+                JSON_RESPONSE_FORMATS,
+                ChatCompletionRequest,
+                ResponsesRequest,
             )
-        ) or (
-            isinstance(request, ResponsesRequest)
-            and request.has_json_schema_constraint()
-        ):
-            sig = inspect.signature(detector_class)
-            if "commentary_is_reasoning" in sig.parameters:
-                kwargs["commentary_is_reasoning"] = True
+
+            if (
+                isinstance(request, ChatCompletionRequest)
+                and (
+                    request.regex is not None
+                    or request.ebnf is not None
+                    or (
+                        request.response_format is not None
+                        and request.response_format.type in JSON_RESPONSE_FORMATS
+                    )
+                )
+            ) or (
+                isinstance(request, ResponsesRequest)
+                and request.has_json_schema_constraint()
+            ):
+                sig = inspect.signature(detector_class)
+                if "commentary_is_reasoning" in sig.parameters:
+                    kwargs["commentary_is_reasoning"] = True
 
         if prefix is None:
             prefix = getattr(request, "_response_parser_prefix", "")
         if issubclass(detector_class, ResponseTemplateReasoningDetector):
             if prefix:
                 kwargs["prefix"] = prefix
-            if isinstance(request, (ChatCompletionRequest, ResponsesRequest)):
-                kwargs["grammar_start"] = request._response_parser_grammar_start
-                kwargs["tools"] = request.tools
-                kwargs["constrained"] = grammar_holds_calls(
-                    request._response_parser_tool_grammar,
-                    request._response_parser_grammar_start,
+            if request is not None:
+                from sglang.srt.entrypoints.openai.protocol import (
+                    ChatCompletionRequest,
+                    ResponsesRequest,
                 )
+
+                if isinstance(request, (ChatCompletionRequest, ResponsesRequest)):
+                    kwargs["grammar_start"] = request._response_parser_grammar_start
+                    kwargs["tools"] = request.tools
+                    kwargs["constrained"] = grammar_holds_calls(
+                        request._response_parser_tool_grammar,
+                        request._response_parser_grammar_start,
+                    )
 
         self.detector = detector_class(**kwargs)
 

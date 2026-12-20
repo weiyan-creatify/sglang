@@ -180,6 +180,18 @@ if is_flashinfer_available():
                 )
                 return object_list[0]
 
+            def allgather(self, data):
+                import torch.distributed as dist
+
+                gathered = [None] * dist.get_world_size(group=self._cpu_group)
+                dist.all_gather_object(gathered, data, group=self._cpu_group)
+                return gathered
+
+            def barrier(self):
+                import torch.distributed as dist
+
+                dist.barrier(group=self._cpu_group)
+
         _TorchDistBackend = _FixedTorchDistBackend
     except ImportError:
         logger.debug(
@@ -708,6 +720,17 @@ def _get_workspace_manager(use_attn_tp_group: bool) -> FlashInferWorkspaceManage
     ``ctx.resources`` (one per comm group, created lazily)."""
 
     buffers = get_resources().buffers
+    if not use_attn_tp_group:
+        # When attention TP and MoE reduction use the exact same coordinator
+        # (standard TP without DP attention), share one workspace instead of
+        # allocating two identical MNNVL/symm-mem workspaces.
+        try:
+            _, _, attn_coord = resolve_fusion_group(use_attn_tp_group=True)
+            _, _, moe_coord = resolve_fusion_group(use_attn_tp_group=False)
+            if attn_coord is moe_coord:
+                use_attn_tp_group = True
+        except Exception:
+            pass
     name = (
         "flashinfer_fusion_attn_tp_workspace"
         if use_attn_tp_group
@@ -1117,7 +1140,6 @@ def pre_initialize_workspaces(
 
 
 def cleanup_flashinfer_workspace():
-
     buffers = get_resources().buffers
     for name in (
         "flashinfer_fusion_attn_tp_workspace",

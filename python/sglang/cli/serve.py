@@ -30,6 +30,7 @@ from sglang.multimodal_gen.runtime.utils.process import (
     defer_full_gc_for_imports,
     hold_nvml,
 )
+from sglang.srt.entrypoints.startup_gc import no_full_gc
 from sglang.srt.utils import kill_process_tree
 from sglang.srt.utils.log_utils import suppress_noisy_warnings
 
@@ -110,10 +111,12 @@ def _run_llm(request: ServeRequest) -> None:
         _print_llm_help(request)
         return
 
-    from sglang.launch_server import run_server
-    from sglang.srt.server_args import prepare_server_args
+    # Resolving the arguments imports as well: each model's configuration.
+    with no_full_gc():
+        from sglang.launch_server import run_server
+        from sglang.srt.server_args import prepare_server_args
 
-    server_args = prepare_server_args(list(request.argv))
+        server_args = prepare_server_args(list(request.argv))
     run_server(server_args)
 
 
@@ -235,7 +238,8 @@ def serve(args, extra_argv):
 
     from sglang.srt.plugins import load_plugins
 
-    load_plugins()
+    with no_full_gc():  # plugins import the modules they hook into
+        load_plugins()
 
     try:
         if backend_name == "auto":

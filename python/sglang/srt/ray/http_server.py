@@ -17,7 +17,7 @@ from typing import Callable, Optional
 
 from sglang.srt.entrypoints.engine import init_tokenizer_manager
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
-from sglang.srt.managers.scheduler import run_scheduler_process
+from sglang.srt.managers.scheduler_entry import run_scheduler_process
 from sglang.srt.server_args import ServerArgs
 
 
@@ -33,10 +33,12 @@ def launch_server(
 
     Mirrors http_server.launch_server() but uses RayEngine for scheduler launching.
     """
+    from sglang.srt.entrypoints.engine import (
+        reserve_http_socket as _reserve_http_socket,
+    )
     from sglang.srt.entrypoints.http_server import (
         _execute_server_warmup,
         _limit_tokenizer_intra_op_threads,
-        _reserve_http_socket,
         _setup_and_run_http_server,
     )
     from sglang.srt.ray.engine import RayEngine

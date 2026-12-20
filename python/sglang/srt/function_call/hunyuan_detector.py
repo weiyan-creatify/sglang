@@ -1,8 +1,10 @@
+from __future__ import annotations
+
 import copy
 import json
 import logging
 import re
-from typing import Any, Dict, List, Literal, Optional, Set, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Set, Union
 from urllib.parse import unquote
 
 from xgrammar import StructuralTag
@@ -19,7 +21,6 @@ from xgrammar.structural_tag import (
 )
 
 from sglang.srt.constrained.json_schema_validation import validate_xgrammar_json_schema
-from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.environ import ToolStrictLevel, envs
 from sglang.srt.function_call import response_template_structural_tag as xml
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
@@ -31,6 +32,9 @@ from sglang.srt.function_call.core_types import (
 )
 from sglang.srt.function_call.utils import get_schema_properties
 from sglang.srt.parser.chat_parsing.response_parser import _schema_types
+
+if TYPE_CHECKING:
+    from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 
 logger = logging.getLogger(__name__)
 
@@ -839,6 +843,8 @@ class HunyuanDetector(BaseFormatDetector):
         thinking_mode: bool = False,
         parallel_tool_calls: bool = True,
     ) -> Optional[StructuralTag]:
+        from sglang.srt.entrypoints.openai.protocol import ToolChoice
+
         is_named = isinstance(tool_choice, ToolChoice)
         if is_named:
             tools = [

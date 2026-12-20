@@ -112,7 +112,6 @@ from sglang.srt.disaggregation.decode import (
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
 )
-from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.kv_events import uses_dynamo_format
 from sglang.srt.disaggregation.mode import (
     DisaggregationMode,
@@ -144,13 +143,14 @@ from sglang.srt.dllm.overlap import (
     needs_batch_result,
     resolve_dllm_inputs,
 )
+from sglang.srt.entrypoints.startup_gc import pause_full_gc, resume_full_gc
 from sglang.srt.environ import envs, freeze_env_reads
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.hf_transformers import (
     get_processor,
-    get_tokenizer,
     get_tokenizer_from_processor,
+    get_worker_tokenizer,
 )
 from sglang.srt.kernel_plugins.nvidia.binding import install_megakernel_hooks
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
@@ -1106,7 +1106,7 @@ class Scheduler(
                 )
                 self.tokenizer = get_tokenizer_from_processor(self.processor)
             else:
-                self.tokenizer = get_tokenizer(
+                self.tokenizer = get_worker_tokenizer(
                     get_serving().tokenizer_path,
                     tokenizer_mode=get_serving().tokenizer_mode,
                     trust_remote_code=get_model().trust_remote_code,
@@ -2100,6 +2100,8 @@ class Scheduler(
             "zmq_to_scheduler",
             "mooncake",
         ]:
+            from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
+
             self.mm_receiver = create_mm_receiver(
                 self.server_args,
                 dtype=self.model_config.dtype,
@@ -8630,6 +8632,9 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
+    # No full garbage collection while the scheduler initializes, and what its
+    # imports created is frozen from here on; see entrypoints/startup_gc.py.
+    pause_full_gc(freeze_now=True)
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     # Foundry CUDA graph persistence (--cuda-graph-persistence) for this rank.
@@ -8676,6 +8681,7 @@ def run_scheduler_process(
         install_megakernel_hooks(server_args, gpu_id=gpu_id)
         scheduler = Scheduler(server_args, port_args)
         get_foundry_adapter().log_init_summary()
+        resume_full_gc()
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())

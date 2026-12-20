@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.entrypoints.startup_gc import full_gc_is_paused
 from sglang.srt.layers.cp.cp_decode_attn_tp import can_defer_cp_decode_attn_tp
 from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
@@ -51,13 +52,19 @@ def freeze_gc(enable_cudagraph_gc: bool):
     Clean up first. If GC is disabled during capture, freeze the remaining
     objects and pause automatic collection until capture ends. A heap frozen
     before the capture, as after warmup, is frozen again after it.
+
+    In a process that is still starting up (entrypoints/startup_gc.py) the
+    frozen heap is what its imports created. That stays frozen throughout, so
+    the closing collection walks what the startup built, not every module.
     """
     gc.collect()
     should_freeze = not enable_cudagraph_gc
     gc_was_enabled = gc.isenabled()
     heap_was_frozen = gc.get_freeze_count() > 0
+    keep_frozen = heap_was_frozen and full_gc_is_paused()
     if should_freeze:
-        gc.freeze()
+        if not keep_frozen:
+            gc.freeze()
         # A collection can finalize a Triton kernel, and unloading its module
         # on a capturing stream is not permitted and invalidates the capture.
         gc.disable()
@@ -67,9 +74,10 @@ def freeze_gc(enable_cudagraph_gc: bool):
         if should_freeze:
             if gc_was_enabled:
                 gc.enable()
-            gc.unfreeze()
+            if not keep_frozen:
+                gc.unfreeze()
             gc.collect()
-            if heap_was_frozen:
+            if heap_was_frozen and not keep_frozen:
                 gc.freeze()
 
 

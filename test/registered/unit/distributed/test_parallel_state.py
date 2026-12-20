@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import sys
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -556,6 +557,35 @@ def test_variable_collectives_on_gloo(tmp_path):
         args=((tmp_path / "rendezvous").as_uri(),),
         nprocs=2,
     )
+
+
+def test_in_the_same_node_as_singleton_and_cache_lifecycle():
+    """Singleton groups short-circuit without collectives, and cached node
+    topology entries are cleared when parallel state is destroyed."""
+    pg = SimpleNamespace(group_name="tp_cache_test")
+    with (
+        patch.object(dist, "get_backend", return_value=dist.Backend.GLOO),
+        patch.object(dist, "get_rank", return_value=0),
+        patch.object(dist, "get_world_size", return_value=1),
+        patch.object(dist, "all_reduce", side_effect=AssertionError("unexpected")),
+    ):
+        assert parallel_state.in_the_same_node_as(pg) == [True]
+
+    parallel_state._SAME_NODE_CACHE[("tp_cache_test", 0)] = [True, True]
+    with (
+        patch.object(dist, "get_backend", return_value=dist.Backend.GLOO),
+        patch.object(dist, "get_rank", return_value=0),
+        patch.object(dist, "get_world_size", return_value=2),
+        patch.object(dist, "all_reduce", side_effect=AssertionError("unexpected")),
+    ):
+        cached = parallel_state.in_the_same_node_as(pg, source_rank=0)
+        assert cached == [True, True]
+        cached.append(False)
+        assert parallel_state.in_the_same_node_as(pg, source_rank=0) == [True, True]
+
+    publish_build_topology(tp_size=1)
+    parallel_state.destroy_model_parallel()
+    assert ("tp_cache_test", 0) not in parallel_state._SAME_NODE_CACHE
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -547,6 +548,9 @@ def _cat(tensors: list[torch.Tensor], dim: int = -1) -> torch.Tensor:
 
     qk_nope, qk_rope = tensors
     assert qk_nope.ndim == 3 and qk_rope.ndim == 3
+
+    if os.environ.get("TORCHDYNAMO_DISABLE") == "1":
+        return torch.cat(tensors, dim=dim)
 
     torch._dynamo.mark_dynamic(qk_nope, 0)
     torch._dynamo.mark_dynamic(qk_rope, 0)

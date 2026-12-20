@@ -1,10 +1,18 @@
 import argparse
 
-from sglang.cli.utils import get_git_commit_hash
+from sglang.srt.entrypoints.package_metadata import speed_up_package_metadata
+
+speed_up_package_metadata()
+
+from sglang.cli.checkpoint_prefetch import start_checkpoint_prefetch
+from sglang.srt.entrypoints.dynamo_startup import configure_dynamo_for_cli
+from sglang.srt.entrypoints.startup_gc import no_full_gc
 from sglang.version import __version__
 
 
 def version(args, extra_argv):
+    from sglang.cli.utils import get_git_commit_hash
+
     print(f"sglang version: {__version__}")
     print(f"git revision: {get_git_commit_hash()[:7]}")
 
@@ -52,7 +60,12 @@ def main():
     args, extra_argv = parser.parse_known_args()
 
     if args.subcommand == "serve":
-        from sglang.cli.serve import serve
+        # Skip eager TorchDynamo/Inductor imports when --enable-torch-compile
+        # is not requested.
+        configure_dynamo_for_cli(extra_argv)
+        start_checkpoint_prefetch(extra_argv)
+        with no_full_gc():
+            from sglang.cli.serve import serve
 
         serve(args, extra_argv)
     elif args.subcommand == "generate":

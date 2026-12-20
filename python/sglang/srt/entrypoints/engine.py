@@ -25,6 +25,7 @@ import contextlib
 import copy
 import dataclasses
 import gc
+import ipaddress
 import logging
 import multiprocessing as mp
 import os
@@ -78,7 +79,6 @@ from sglang.srt.managers.data_parallel_controller import (
     run_data_parallel_controller_process,
     run_scheduler_process_with_init_pipe,
 )
-from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.disagg_service import start_disagg_service_for_rust_server
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
@@ -114,7 +114,10 @@ from sglang.srt.managers.multi_tokenizer_mixin import (
     write_data_for_multi_tokenizer,
 )
 from sglang.srt.managers.req_types import ReturnHiddenStatesMode
-from sglang.srt.managers.scheduler import run_scheduler_process
+from sglang.srt.managers.scheduler_entry import (
+    run_detokenizer_process,
+    run_scheduler_process,
+)
 from sglang.srt.managers.tokenizer_manager import (
     TokenizerManager,
     get_tokenizer_worker_class,
@@ -193,6 +196,41 @@ _is_cuda = is_cuda()
 
 def _server_args_for_logging(server_args: ServerArgs) -> Dict[str, Any]:
     return redact_server_args_secrets(server_args.resolved_dict())
+
+
+def reserve_http_socket(server_args: ServerArgs) -> Optional[socket.socket]:
+    """Bind host:port before the model load, for the HTTP server to listen on.
+
+    connect() never picks an explicitly bound port as its source port, so the
+    load cannot take it; until uvicorn listens, clients are refused at once.
+    """
+    if server_args.node_rank >= 1 or envs.SGLANG_RUST_SERVER.get():
+        # Those serve host:port from another process.
+        return None
+    try:
+        version = ipaddress.ip_address(server_args.host).version
+    except ValueError:
+        # uvicorn binds every address a host name resolves to.
+        return None
+
+    family = socket.AF_INET6 if version == 6 else socket.AF_INET
+    sock = socket.socket(family=family)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6 and server_args.tokenizer_worker_num == 1:
+            # uvloop's create_server sets it; uvicorn's worker listener does not.
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        sock.bind((server_args.host, server_args.port))
+    except OSError as error:
+        sock.close()
+        # The port may still free up during the load, so the server's own bind
+        # decides, as before.
+        logger.warning(
+            f"Could not reserve {server_args.host}:{server_args.port} for the HTTP "
+            f"server: {error}"
+        )
+        return None
+    return sock
 
 
 @dataclasses.dataclass
@@ -1212,6 +1250,7 @@ class Engine(EngineScoreMixin, EngineBase):
         run_detokenizer_process_func: Callable,
         port_args: Optional[PortArgs] = None,
         placement_group=None,
+        while_waiting_for_ready: Optional[Callable[[], None]] = None,
     ) -> Tuple[
         TokenizerManager,
         TemplateManager,
@@ -1482,6 +1521,8 @@ class Engine(EngineScoreMixin, EngineBase):
 
             startup_complete = False
             try:
+                if while_waiting_for_ready is not None:
+                    while_waiting_for_ready()
                 # Wait for the model to finish loading
                 scheduler_init_result.wait_for_ready()
 

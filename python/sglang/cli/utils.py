@@ -88,6 +88,72 @@ def _is_gated_diffusion_repo(repo_id: str) -> bool:
         return False
 
 
+# Substrings of non-diffusers diffusion checkpoints that may ship a top-level
+# `config.json` with an `architectures` field (e.g. unified image-gen models).
+# Any local path matching one of these still goes through the full diffusion
+# registry so auto-detection stays exact.
+_NON_DIFFUSERS_DIFFUSION_HINTS = (
+    "sana-video",
+    "sana_video",
+    "ming-image",
+    "minimax-h3",
+    "fasth3",
+    "pika-h3",
+    "pi05",
+    "pi0.5",
+    "flux",
+    "praxis",
+    "hunyuan3d",
+    "hunyuanimage",
+    "ideogram",
+    "hidream",
+    "sensenova",
+)
+
+
+def _is_plain_local_llm_dir(model_path: str) -> bool:
+    """Fast check for standard local transformers LLM directories so LLM
+    launches do not pay ~3-4 s importing the multimodal_gen diffusion registry.
+    Errs toward False: any ambiguous path falls through to the registry.
+    """
+    if not os.path.isdir(model_path):
+        return False
+    lower = model_path.lower()
+    if any(hint in lower for hint in _NON_DIFFUSERS_DIFFUSION_HINTS):
+        return False
+    for name in ("model_index.json", "modular_model_index.json", "manifest.json"):
+        if os.path.isfile(os.path.join(model_path, name)):
+            return False
+    config_path = os.path.join(model_path, "config.json")
+    if not os.path.isfile(config_path):
+        return False
+    try:
+        with open(config_path) as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(config, dict):
+        return False
+    if (
+        "_class_name" in config
+        or "_diffusers_version" in config
+        or "dit" in config
+        or config.get("type") == "praxis"
+        or config.get("model_type") == "praxis"
+    ):
+        return False
+    archs = config.get("architectures")
+    if not isinstance(archs, list) or not archs:
+        return False
+    if any(
+        isinstance(a, str)
+        and any(h in a.lower() for h in ("sensenova", "hunyuanimage", "hidream"))
+        for a in archs
+    ):
+        return False
+    return True
+
+
 def get_is_diffusion_model(model_path: str) -> bool:
     """Detect whether model_path points to a diffusion model.
 
@@ -102,6 +168,9 @@ def get_is_diffusion_model(model_path: str) -> bool:
     if _is_overlay_diffusion_model(model_path):
         # short-circuit, if applicable for the overlay mechanism (diffusion-only)
         return True
+
+    if _is_plain_local_llm_dir(model_path):
+        return False
 
     # the diffusion registry is authoritative for native models, including
     # local directories without a top-level model_index.json

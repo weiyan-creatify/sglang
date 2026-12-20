@@ -368,8 +368,21 @@ def with_nvml_context(fn: Callable[_P, _R]) -> Callable[_P, _R]:
     return wrapper
 
 
+_FULL_NVLINK_CACHE: dict[tuple[int, ...], bool] = {}
+
+
 @with_nvml_context
 def is_full_nvlink(physical_device_ids: List[int], world_size: int) -> bool:
+    cache_key = tuple(physical_device_ids)
+    cached = _FULL_NVLINK_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    result = _query_is_full_nvlink(physical_device_ids, world_size)
+    _FULL_NVLINK_CACHE[cache_key] = result
+    return result
+
+
+def _query_is_full_nvlink(physical_device_ids: List[int], world_size: int) -> bool:
     if _is_hip:
         """
         query if the set of gpus are fully connected by xgmi (1 hop)
@@ -475,6 +488,30 @@ def gather_physical_device_ids(
     return physical_device_ids
 
 
+def _group_is_full_nvlink(
+    group: torch.distributed.ProcessGroup,
+    physical_device_ids: List[int],
+    world_size: int,
+) -> bool:
+    """Query NVLink topology once on rank 0 of `group` and broadcast the boolean
+    to peers, avoiding N-way NVML driver lock contention during multi-GPU init."""
+    cache_key = tuple(physical_device_ids)
+    cached = _FULL_NVLINK_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    rank = dist.get_rank(group=group)
+    flag = torch.tensor(
+        [1 if (rank == 0 and is_full_nvlink(physical_device_ids, world_size)) else 0],
+        dtype=torch.int32,
+        device="cpu",
+    )
+    src = dist.get_global_rank(group, 0)
+    dist.broadcast(flag, src=src, group=group)
+    result = bool(flag.item())
+    _FULL_NVLINK_CACHE[cache_key] = result
+    return result
+
+
 def in_one_nvlink_domain(
     group: torch.distributed.ProcessGroup, device: torch.device
 ) -> bool:
@@ -483,7 +520,9 @@ def in_one_nvlink_domain(
     world_size = dist.get_world_size(group=group)
     if not all(in_the_same_node_as(group, source_rank=0)):
         return is_one_nvlink_clique(group, device)
-    return is_full_nvlink(gather_physical_device_ids(group, device), world_size)
+    return _group_is_full_nvlink(
+        group, gather_physical_device_ids(group, device), world_size
+    )
 
 
 def can_use_custom_all_reduce_with_nvlink(
@@ -520,7 +559,7 @@ def can_use_custom_all_reduce_with_nvlink(
         return
 
     physical_device_ids = gather_physical_device_ids(group, device)
-    full_nvlink = is_full_nvlink(physical_device_ids, world_size)
+    full_nvlink = _group_is_full_nvlink(group, physical_device_ids, world_size)
 
     # test nvlink first, this will filter out most of the cases
     # where custom allreduce is not supported
