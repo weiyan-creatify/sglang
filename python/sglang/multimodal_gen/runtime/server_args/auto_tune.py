@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Iterable
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
     DiffusersGenericPipelineConfig,
 )
@@ -227,17 +228,23 @@ class ServerArgsAutoTuner:
         )
 
         args = self.server_args
+        config = args.pipeline_config
         # as build_pipeline picks it; a pipeline named by model_index.json, or the
         # diffusers fallback, finds that index at model_subfolder
         name = args.pipeline_class_name or get_non_diffusers_pipeline_name(
             args.model_path
         )
-        pipeline_cls = (
-            get_pipeline_class(name)
-            if name
-            and not isinstance(args.pipeline_config, DiffusersGenericPipelineConfig)
-            else None
-        )
+        if not name or isinstance(config, DiffusersGenericPipelineConfig):
+            return args.model_subfolder
+        # The config resolved from the same model path may state its pipeline's
+        # rule; it answers without the pipeline, whose import brings every loader.
+        if (
+            args.pipeline_class_name is None
+            and type(config).checkpoint_subfolder
+            is not PipelineConfig.checkpoint_subfolder
+        ):
+            return config.checkpoint_subfolder(args)
+        pipeline_cls = get_pipeline_class(name)
         if pipeline_cls is None:
             return args.model_subfolder
         try:
@@ -1078,18 +1085,17 @@ class ServerArgsAutoTuner:
         tp_size = args.tp_size or 1
         encoder_ranks = 1
         if speed:
-            from sglang.multimodal_gen.runtime.models.encoders.base import (
-                group_has_measured_topology,
-            )
-
             replica = max(1, args.num_gpus // max(1, args.dp_size or 1))
             # TP shards the encoders; the loader folds a (wide) one across the
             # whole replica only over P2P
-            folds = replica > tp_size and (
-                args.encoder_parallel == "fold"
-                or args.encoder_parallel == "auto"
-                and group_has_measured_topology(SimpleNamespace(world_size=replica))
-            )
+            folds = replica > tp_size and args.encoder_parallel == "fold"
+            if replica > tp_size and args.encoder_parallel == "auto":
+                # the encoder module imports the model stack; ask it only here
+                from sglang.multimodal_gen.runtime.models.encoders.base import (
+                    group_has_measured_topology,
+                )
+
+                folds = group_has_measured_topology(SimpleNamespace(world_size=replica))
             encoder_ranks = replica if folds else tp_size
         encoders = [
             LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,

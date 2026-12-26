@@ -34,6 +34,9 @@ if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 _DIFFUSION_PREFIX = "sglang.multimodal_gen."
+# Exit status of a worker that could not import the pipeline its launcher
+# resolved by name (EX_CONFIG).
+PIPELINE_IMPORT_FAILED_EXIT_CODE = 78
 _RUNTIME_NAMESPACES = (
     "sglang.multimodal_gen.runtime",
     "sglang.multimodal_gen.runtime.managers",
@@ -123,6 +126,10 @@ class ServerArgsPayload:
         return server_args
 
 
+class WorkerPipelineImportError(RuntimeError):
+    """A worker could not import the pipeline its launcher resolved by name."""
+
+
 @dataclass(frozen=True, slots=True)
 class SchedulerProcessSpec:
     """Everything a scheduler child needs, without eagerly importing runtime state."""
@@ -134,6 +141,9 @@ class SchedulerProcessSpec:
     # CUDA ordinals of this rank's Ulysses peers when its exchanges will run
     # over CUDA IPC (empty otherwise); see _enable_peer_access_early
     ulysses_peer_devices: tuple[int, ...] = ()
+    # The launcher resolved the model under registry.defer_pipeline_import(),
+    # so this process resolves it the same way and reports a failed import.
+    defer_pipeline_import: bool = False
 
 
 def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
@@ -186,12 +196,30 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
         # binding created earlier would retain the unpatched callable.
         from sglang.multimodal_gen.runtime.managers import gpu_worker
 
-    gpu_worker.run_scheduler_process(
-        local_rank=spec.local_rank,
-        rank=spec.rank,
-        server_args=server_args,
-        pipe_writer=spec.pipe_writer,
-    )
+    if not spec.defer_pipeline_import:
+        gpu_worker.run_scheduler_process(
+            local_rank=spec.local_rank,
+            rank=spec.rank,
+            server_args=server_args,
+            pipe_writer=spec.pipe_writer,
+        )
+        return
+
+    from sglang.multimodal_gen import registry
+
+    try:
+        with registry.defer_pipeline_import():
+            gpu_worker.run_scheduler_process(
+                local_rank=spec.local_rank,
+                rank=spec.rank,
+                server_args=server_args,
+                pipe_writer=spec.pipe_writer,
+            )
+    except registry.PipelineImportError as error:
+        # The launcher resolves the model again with the pipeline imported
+        # there, which falls back to Diffusers or reports the failure.
+        logging.getLogger(__name__).warning("Worker %d: %s", spec.rank, error)
+        sys.exit(PIPELINE_IMPORT_FAILED_EXIT_CODE)
 
 
 def _preload_mindiesd(server_args: ServerArgs) -> None:

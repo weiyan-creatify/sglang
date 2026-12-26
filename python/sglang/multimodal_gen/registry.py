@@ -11,12 +11,14 @@ import dataclasses
 import importlib
 import os
 import pkgutil
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
     Dict,
+    Iterator,
     List,
     Optional,
     Tuple,
@@ -25,6 +27,11 @@ from typing import (
 )
 
 if TYPE_CHECKING:
+    # Importing the base pipeline imports every component loader, which
+    # resolving a model's configs does not need.
+    from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+        ComposedPipelineBase,
+    )
     from sglang.multimodal_gen.runtime.server_args import Backend
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
@@ -69,9 +76,6 @@ from sglang.multimodal_gen.runtime.loader.weights.hub import (
     load_dict,
     maybe_download_model_index,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
-    ComposedPipelineBase,
-)
 from sglang.multimodal_gen.runtime.utils.external_model_package import (
     load_external_model_package,
 )
@@ -82,7 +86,7 @@ logger = init_logger(__name__)
 
 # --- Part 1: Pipeline Discovery ---
 
-_PIPELINE_REGISTRY: Dict[str, Type[ComposedPipelineBase]] = {}
+_PIPELINE_REGISTRY: Dict[str, Type["ComposedPipelineBase"]] = {}
 _BUILTIN_PIPELINES_DISCOVERED = False
 
 # Registry for pipeline configuration classes (for safetensors files without model_index.json)
@@ -114,6 +118,10 @@ def _register_pipeline_module(module_name: str) -> None:
         return
     if not hasattr(pipeline_module, "EntryClass"):
         return
+    from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+        ComposedPipelineBase,
+    )
+
     entry_cls = pipeline_module.EntryClass
     entry_cls_list = [entry_cls] if not isinstance(entry_cls, list) else entry_cls
 
@@ -178,16 +186,68 @@ def get_pipeline_config_classes(
     """
     Get the configuration classes for a pipeline.
     """
-    _ensure_pipeline_registered(pipeline_class_name)
+    load_external_model_package()
+    # A config module may declare its pipeline's classes itself
+    # (pipeline_config_registry_entries); the pipeline, which imports its
+    # whole model and loader stack, is then not needed to answer.
+    if pipeline_class_name not in _PIPELINE_CONFIG_REGISTRY:
+        _ensure_pipeline_registered(pipeline_class_name)
     return _PIPELINE_CONFIG_REGISTRY.get(pipeline_class_name)
 
 
 def get_pipeline_class(
     pipeline_class_name: str,
-) -> Type[ComposedPipelineBase] | None:
+) -> Type["ComposedPipelineBase"] | None:
     """Get a registered pipeline class by name."""
     _ensure_pipeline_registered(pipeline_class_name)
     return _PIPELINE_REGISTRY.get(pipeline_class_name)
+
+
+def _has_pipeline(pipeline_class_name: str) -> bool:
+    """Whether a pipeline is registered or declared by a builtin module, without
+    importing a builtin module that only declares it."""
+    load_external_model_package()
+    return (
+        pipeline_class_name in _PIPELINE_REGISTRY
+        or pipeline_class_name in _BUILTIN_MODULES
+        or get_pipeline_class(pipeline_class_name) is not None
+    )
+
+
+class PipelineImportError(ValueError):
+    """A native pipeline that was resolved by name could not be imported."""
+
+
+# Set by defer_pipeline_import().
+_PIPELINE_IMPORT_DEFERRED = False
+
+
+def is_pipeline_import_deferred() -> bool:
+    return _PIPELINE_IMPORT_DEFERRED
+
+
+@contextmanager
+def defer_pipeline_import() -> Iterator[None]:
+    """Resolve native models by their pipeline's name, without importing it.
+
+    For a launcher whose workers import the pipeline. The import brings the
+    pipeline's models and loaders, which resolving the server arguments does
+    not need, so the workers can start before it. Whether the pipeline can be
+    imported is then not known here: ``get_model_info`` cannot fall back to
+    Diffusers for one that cannot, and ``ModelInfo.pipeline_cls`` raises
+    ``PipelineImportError`` where the import fails. The launcher then resolves
+    the model again outside this context, which imports the pipeline.
+    """
+    global _PIPELINE_IMPORT_DEFERRED
+    previous = _PIPELINE_IMPORT_DEFERRED
+    _PIPELINE_IMPORT_DEFERRED = True
+    # a cached result does not record how it was resolved
+    get_model_info.cache_clear()
+    try:
+        yield
+    finally:
+        _PIPELINE_IMPORT_DEFERRED = previous
+        get_model_info.cache_clear()
 
 
 def get_registered_pipeline_names() -> List[str]:
@@ -296,7 +356,7 @@ def register_configs(
 
 
 def register_pipeline(
-    pipeline_cls: Type[ComposedPipelineBase],
+    pipeline_cls: Type["ComposedPipelineBase"],
     *,
     sampling_param_cls: Any,
     pipeline_config_cls: Type[PipelineConfig],
@@ -305,6 +365,10 @@ def register_pipeline(
     overwrite: bool = False,
 ) -> None:
     """Register an out-of-tree native diffusion pipeline and its configs."""
+    from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+        ComposedPipelineBase,
+    )
+
     if not issubclass(pipeline_cls, ComposedPipelineBase):
         raise TypeError("pipeline_cls must inherit from ComposedPipelineBase")
     if not issubclass(pipeline_config_cls, PipelineConfig):
@@ -640,9 +704,23 @@ class ModelInfo:
     diffusers model within this framework.
     """
 
-    pipeline_cls: Type[ComposedPipelineBase]
     sampling_param_cls: Any
     pipeline_config_cls: Type[PipelineConfig]
+    # The class, or under defer_pipeline_import() the name of a native pipeline,
+    # which pipeline_cls imports on first use.
+    pipeline: Union[Type["ComposedPipelineBase"], str]
+
+    @property
+    def pipeline_cls(self) -> Type["ComposedPipelineBase"]:
+        if not isinstance(self.pipeline, str):
+            return self.pipeline
+        pipeline_cls = get_pipeline_class(self.pipeline)
+        if pipeline_cls is None:
+            raise PipelineImportError(
+                f"Pipeline class '{self.pipeline}' could not be imported; see the "
+                "warning above."
+            )
+        return pipeline_cls
 
 
 def _infer_diffusers_task_type(
@@ -713,9 +791,9 @@ def _get_diffusers_model_info(
                 )
 
     return ModelInfo(
-        pipeline_cls=DiffusersPipeline,
         sampling_param_cls=sampling_param_cls,
         pipeline_config_cls=pipeline_config_cls,
+        pipeline=DiffusersPipeline,
     )
 
 
@@ -817,8 +895,12 @@ def get_model_info(
                 )
             return None
 
-    pipeline_cls = get_pipeline_class(pipeline_class_name)
-    if not pipeline_cls:
+    pipeline: Union[Type[ComposedPipelineBase], str, None]
+    if _PIPELINE_IMPORT_DEFERRED:
+        pipeline = pipeline_class_name if _has_pipeline(pipeline_class_name) else None
+    else:
+        pipeline = get_pipeline_class(pipeline_class_name)
+    if not pipeline:
         if backend == Backend.AUTO:
             logger.warning(
                 f"Pipeline class '{pipeline_class_name}' specified in '{model_path}' has no native sglang support. "
@@ -863,9 +945,9 @@ def get_model_info(
     # 4. Combine and return the complete model info
     logger.debug("Using native sglang backend for model '%s'", model_path)
     model_info = ModelInfo(
-        pipeline_cls=pipeline_cls,
         sampling_param_cls=config_info.sampling_param_cls,
         pipeline_config_cls=config_info.pipeline_config_cls,
+        pipeline=pipeline,
     )
     logger.debug(f"Found model info: {model_info}")
 

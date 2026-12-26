@@ -35,9 +35,6 @@ from sglang.multimodal_gen.configs.sample.lora import parse_lora_paths
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
-from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
-    NunchakuConfig,
-)
 from sglang.multimodal_gen.runtime.loader.utils import BYTES_PER_GB
 from sglang.multimodal_gen.runtime.loader.weights.source import (
     is_explicit_weight_file_reference,
@@ -108,6 +105,10 @@ from sglang.srt.utils.network import is_valid_ipv6_address
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
+    # The runtime config imports the quantized linear layers; only annotated here.
+    from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
+        NunchakuConfig,
+    )
     from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
         HostPinBudget,
     )
@@ -540,7 +541,7 @@ class ServerArgs(DisaggServerArgsMixin):
     disable_autocast: bool | None = None
 
     # Quantization / Nunchaku SVDQuant configuration
-    nunchaku_config: NunchakuSVDQuantArgs | NunchakuConfig | None = field(
+    nunchaku_config: "NunchakuSVDQuantArgs | NunchakuConfig | None" = field(
         default_factory=NunchakuSVDQuantArgs, repr=False
     )
 
@@ -1036,7 +1037,7 @@ class ServerArgs(DisaggServerArgsMixin):
         """
 
         ncfg = self.nunchaku_config
-        if ncfg is None or isinstance(ncfg, NunchakuConfig):
+        if not isinstance(ncfg, NunchakuSVDQuantArgs):
             return
 
         resolution = ncfg.resolve_runtime_config()
@@ -4008,6 +4009,9 @@ class ServerArgs(DisaggServerArgsMixin):
         )
 
     def _normalize_quantization_overrides(self) -> None:
+        if not self.quantization_overrides:
+            self.quantization_overrides = None
+            return
         from sglang.multimodal_gen.runtime.layers.quantization import (
             MIXED_PRECISION_FORMATS,
         )
@@ -4015,9 +4019,6 @@ class ServerArgs(DisaggServerArgsMixin):
             parse_precision_rules,
         )
 
-        if not self.quantization_overrides:
-            self.quantization_overrides = None
-            return
         entries = [entry.strip() for entry in self.quantization_overrides]
         if not all(entries):
             raise ValueError("--quantization-overrides entries cannot be empty")

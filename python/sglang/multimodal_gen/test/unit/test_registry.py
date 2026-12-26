@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import py_compile
+import subprocess
 import sys
 import zipfile
 from contextlib import ExitStack
@@ -126,6 +127,64 @@ def test_auto_backend_falls_back_when_the_pipeline_fails_to_import(
     assert not registry._PIPELINE_REGISTRY
 
 
+def test_deferring_the_pipeline_import_leaves_it_to_first_use(
+    tmp_path, monkeypatch, undiscovered_pipelines
+):
+    """A launcher that defers the import must resolve the classes an undeferred
+    one resolves, and import the pipeline only when its class is used."""
+    imported = []
+    register_pipeline_module = registry._register_pipeline_module
+
+    def record(module_name):
+        imported.append(module_name)
+        register_pipeline_module(module_name)
+
+    monkeypatch.setattr(registry, "_register_pipeline_module", record)
+    path = _checkpoint_dir(
+        tmp_path / "models--Qwen--Qwen-Image" / "snapshots",
+        index_class="QwenImagePipeline",
+    )
+    with registry.defer_pipeline_import():
+        deferred = registry.get_model_info(path)
+        assert deferred.pipeline == "QwenImagePipeline"
+        assert imported == []
+        pipeline_cls = deferred.pipeline_cls
+        assert imported == [pipeline_cls.__module__]
+    resolved = registry.get_model_info(path)
+    assert resolved.pipeline is pipeline_cls
+    assert (deferred.sampling_param_cls, deferred.pipeline_config_cls) == (
+        resolved.sampling_param_cls,
+        resolved.pipeline_config_cls,
+    )
+
+
+def test_a_deferred_pipeline_that_fails_to_import_is_resolved_again(
+    tmp_path, monkeypatch, undiscovered_pipelines
+):
+    """While the import is deferred, a pipeline that cannot be imported is not
+    known to be missing, so it fails where its class is first used. Resolving
+    again outside the context must then answer as it does without deferral:
+    Diffusers under the auto backend, nothing under the native one."""
+    module_name = registry._BUILTIN_MODULES["QwenImagePipeline"]
+    # None in sys.modules makes importing the module raise ImportError.
+    monkeypatch.setitem(sys.modules, module_name, None)
+    path = _checkpoint_dir(
+        tmp_path / "models--Qwen--Qwen-Image" / "snapshots",
+        index_class="QwenImagePipeline",
+    )
+    for backend in ("auto", "sglang"):
+        with registry.defer_pipeline_import():
+            deferred = registry.get_model_info(path, backend=backend)
+            assert deferred.pipeline == "QwenImagePipeline"
+            with pytest.raises(registry.PipelineImportError):
+                deferred.pipeline_cls
+        resolved = registry.get_model_info(path, backend=backend)
+        if backend == "auto":
+            assert resolved.pipeline_cls.__name__ == "DiffusersPipeline"
+        else:
+            assert resolved is None
+
+
 def test_every_importable_builtin_pipeline_matches_the_index(undiscovered_pipelines):
     registry.get_registered_pipeline_names()
     builtins = {
@@ -147,7 +206,11 @@ def test_unknown_pipeline_does_not_import_builtins(undiscovered_pipelines):
 def test_external_override_survives_lazy_sibling_import(
     monkeypatch, undiscovered_pipelines
 ):
-    class Override(registry.ComposedPipelineBase):
+    from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+        ComposedPipelineBase,
+    )
+
+    class Override(ComposedPipelineBase):
         pipeline_name = "QwenImagePipeline"
 
     monkeypatch.setattr(registry, "_CONFIG_REGISTRY", dict(registry._CONFIG_REGISTRY))
@@ -968,3 +1031,59 @@ def test_diffusers_fallback_infers_video_task_from_pipeline_class(
     ckpt = _checkpoint_dir(tmp_path, index_class=index_class)
     info = registry.get_model_info(ckpt, backend="diffusers")
     assert info.pipeline_config_cls.task_type.name == expected
+
+
+def test_the_launcher_resolves_h3_without_the_pipeline_stack():
+    """Before it starts its workers, the launcher asks for the pipeline's config
+    classes, for the model's classes with the pipeline import deferred and, in
+    auto and speed mode, for the checkpoint partition to size. The config module
+    answers all three, so none may import the pipeline, which brings every
+    loader and the quantization registry; and the classes must be the pair the
+    pipeline class itself declares."""
+    code = """
+import sys
+from types import SimpleNamespace
+from sglang.multimodal_gen import registry
+from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+    MiniMaxH3PipelineConfig,
+)
+from sglang.multimodal_gen.runtime.server_args.auto_tune import ServerArgsAutoTuner
+
+declared = dict(registry._PIPELINE_CONFIG_REGISTRY)
+assert registry.get_pipeline_config_classes("MiniMaxH3Pipeline") is not None
+with registry.defer_pipeline_import():
+    info = registry.get_model_info("MiniMaxAI/MiniMax-H3")
+assert info.pipeline == "MiniMaxH3Pipeline", info
+assert info.pipeline_config_cls is MiniMaxH3PipelineConfig, info
+tuner = ServerArgsAutoTuner(
+    SimpleNamespace(
+        pipeline_class_name=None,
+        pipeline_config=MiniMaxH3PipelineConfig(),
+        model_path="MiniMaxAI/MiniMax-H3",
+        model_variant="fl2va",
+        model_subfolder=None,
+        is_arg_explicitly_set=lambda name: False,
+        explicit_residency_mode=lambda component: None,
+    )
+)
+assert tuner._checkpoint_subfolder() == "FL2VA"
+runtime = "sglang.multimodal_gen.runtime."
+heavy = [
+    name
+    for name in (
+        runtime + "pipelines.minimax_h3_pipeline",
+        runtime + "pipelines_core.composed_pipeline_base",
+        runtime + "loader.fsdp_load",
+        runtime + "layers.quantization",
+    )
+    if name in sys.modules
+]
+assert not heavy, heavy
+for name, classes in declared.items():
+    pipeline = registry.get_pipeline_class(name)
+    assert (pipeline.pipeline_config_cls, pipeline.sampling_params_cls) == classes, name
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
+    )
+    assert result.returncode == 0, result.stderr[-2000:]

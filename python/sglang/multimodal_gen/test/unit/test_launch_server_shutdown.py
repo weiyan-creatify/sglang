@@ -6,10 +6,11 @@ import sys
 import time
 import unittest
 import warnings
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from sglang.multimodal_gen import registry
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints import launch_server as ls
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import ShutdownReq
@@ -20,6 +21,8 @@ def _startup_worker(spec):
     if spec.rank == 11:
         if outcome == "exit":
             os._exit(23)
+        if outcome == "pipeline_import":
+            os._exit(ls.PIPELINE_IMPORT_FAILED_EXIT_CODE)
         if outcome == "error":
             spec.pipe_writer.send({"status": "error", "error": "bad checkpoint"})
         elif outcome == "ready_exit":
@@ -87,8 +90,13 @@ class TestLaunchServerShutdown(unittest.TestCase):
                 patch.object(ls, "configure_logger"),
                 patch.object(ls, "_find_available_port", side_effect=lambda port: port),
                 patch.object(ls, "_start_scheduler_processes", side_effect=starts),
-                patch.object(ls, "resolve_sampling_params_cls"),
-                patch.object(ls, "DiffusionServer", return_value=router) as server,
+                patch(
+                    "sglang.multimodal_gen.runtime.entrypoints.openai.utils.resolve_sampling_params_cls"
+                ),
+                patch(
+                    "sglang.multimodal_gen.runtime.disaggregation.orchestrator.DiffusionServer",
+                    return_value=router,
+                ) as server,
             ):
                 with self.assertRaises(RuntimeError):
                     ls.launch_pool_disagg_server(args, [[0]], [[1]], [[0]])
@@ -119,6 +127,7 @@ class TestLaunchServerShutdown(unittest.TestCase):
         for outcome in (
             "ready",
             "exit",
+            "pipeline_import",
             "error",
             "eof",
             "ready_exit",
@@ -174,11 +183,19 @@ class TestLaunchServerShutdown(unittest.TestCase):
                         error = {
                             "spawn_error": OSError,
                             "interrupt": KeyboardInterrupt,
+                            # the launcher resolves the model again on this one
+                            "pipeline_import": ls.WorkerPipelineImportError,
                         }.get(outcome, RuntimeError)
-                        with self.assertRaises(error):
-                            ls._start_scheduler_processes(
-                                payload, [(3, 10), (4, 11)], "test-r"
-                            )
+                        with ExitStack() as stack:
+                            if outcome == "pipeline_import":
+                                # the status is only read this way by a launcher
+                                # that left the import to its workers
+                                stack.enter_context(registry.defer_pipeline_import())
+                            with self.assertRaises(error) as raised:
+                                ls._start_scheduler_processes(
+                                    payload, [(3, 10), (4, 11)], "test-r"
+                                )
+                        self.assertIs(type(raised.exception), error)
                         self.assertFalse(any(p.is_alive() for p in processes))
                     self.assertTrue(all(pipe.closed for pipe in pipes))
             finally:
@@ -204,7 +221,9 @@ class TestLaunchServerShutdown(unittest.TestCase):
                     patch.object(ls, "init_diffusion_tracing"),
                     patch.object(ls, "set_global_server_args"),
                     patch.object(ls, "configure_media_url_policy"),
-                    patch.object(ls, "create_app"),
+                    patch(
+                        "sglang.multimodal_gen.runtime.entrypoints.http_server.create_app"
+                    ),
                     patch.object(ls.uvicorn, "run") as run,
                 ):
                     ls.launch_http_server_only(server_args)

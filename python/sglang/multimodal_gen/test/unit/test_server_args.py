@@ -1,3 +1,4 @@
+import itertools
 import json
 import os
 import subprocess
@@ -1137,6 +1138,84 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         self.assertEqual(server_args.warmup_mode, "off")
         self.assertTrue(server_args.is_arg_explicitly_set("warmup_mode"))
 
+    def test_serve_resolves_again_when_a_worker_cannot_import_the_pipeline(self):
+        # The serve command resolves the model without importing its pipeline
+        # and learns from a worker that the import fails. It must then serve
+        # what a launcher that imports the pipeline serves, Diffusers under the
+        # auto backend, from the environment it started in.
+        from sglang.multimodal_gen import registry
+        from sglang.multimodal_gen.runtime.entrypoints.cli.serve import (
+            add_multimodal_gen_serve_args,
+            execute_serve_cmd,
+        )
+        from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
+            WorkerPipelineImportError,
+        )
+
+        launched = []
+
+        def config_for(kwargs):
+            if registry.is_pipeline_import_deferred():
+                # as auto-tune sets allocator variables for the model it sized
+                os.environ["SGLANG_TEST_RESOLVED_FOR_NATIVE"] = "1"
+            model_info = registry.get_model_info(
+                kwargs["model_path"], backend=kwargs.get("backend")
+            )
+            return model_info.pipeline_config_cls()
+
+        def launch(server_args):
+            deferred = registry.is_pipeline_import_deferred()
+            launched.append(
+                (
+                    type(server_args.pipeline_config),
+                    deferred,
+                    "SGLANG_TEST_RESOLVED_FOR_NATIVE" in os.environ,
+                )
+            )
+            if deferred:
+                raise WorkerPipelineImportError("as its exit status reports it")
+
+        with tempfile.TemporaryDirectory() as root:
+            model_path = os.path.join(root, "models--Qwen--Qwen-Image", "snapshots")
+            os.makedirs(os.path.join(model_path, "transformer"))
+            os.makedirs(os.path.join(model_path, "vae"))
+            with open(os.path.join(model_path, "model_index.json"), "w") as index:
+                json.dump(
+                    {
+                        "_class_name": "QwenImagePipeline",
+                        "_diffusers_version": "0.40.0.dev0",
+                    },
+                    index,
+                )
+            parser = FlexibleArgumentParser()
+            add_multimodal_gen_serve_args(parser)
+            argv = ["--model-path", model_path]
+            module_name = registry._BUILTIN_MODULES["QwenImagePipeline"]
+            with (
+                patch.object(sys, "argv", ["sglang", "serve"] + argv),
+                patch.dict(os.environ),
+                # None in sys.modules makes importing the module raise ImportError.
+                patch.dict(sys.modules, {module_name: None}),
+                patch.object(registry, "_PIPELINE_REGISTRY", {}),
+                patch.object(PipelineConfig, "from_kwargs", side_effect=config_for),
+                patch(
+                    "sglang.multimodal_gen.runtime.entrypoints.cli.serve.dispatch_launch",
+                    side_effect=launch,
+                ),
+            ):
+                args, unknown_args = parser.parse_known_args(argv)
+                try:
+                    execute_serve_cmd(args, unknown_args)
+                finally:
+                    registry.get_model_info.cache_clear()
+
+        self.assertEqual(len(launched), 2)
+        self.assertEqual(launched[0], (QwenImagePipelineConfig, True, True))
+        fallback_config_cls, deferred, native_environ = launched[1]
+        self.assertTrue(issubclass(fallback_config_cls, DiffusersGenericPipelineConfig))
+        self.assertFalse(deferred)
+        self.assertFalse(native_environ)
+
     def test_retired_warmup_config_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "warmup.*warmup_mode"):
             _from_dict_without_model_resolution(
@@ -1552,6 +1631,55 @@ class TestMiniMaxH3Routing(unittest.TestCase):
                 model_variant=None, model_subfolder=None, model_path=root
             )
             self.assertIsNone(config.checkpoint_subfolder(args))
+
+    def test_each_h3_config_sizes_the_partition_its_pipeline_loads(self):
+        # auto-tune sizes the checkpoint from the config so that the launcher
+        # does not import the pipeline; the answer must be the pipeline's own
+        from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+            FastH3OmniPipelineConfig,
+            PiH3PipelineConfig,
+            PikaH3FlexPipelineConfig,
+        )
+        from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image import (
+            MiniMaxH3ImagePipelineConfig,
+        )
+        from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import (
+            FastH3Pipeline,
+            MiniMaxH3ImagePipeline,
+            PiH3Pipeline,
+            PikaH3FlexPipeline,
+        )
+        from sglang.multimodal_gen.runtime.pipelines.minimax_h3_vdn_pipeline import (
+            VDNH3Pipeline,
+        )
+
+        pairs = (
+            (MiniMaxH3Pipeline, MiniMaxH3PipelineConfig),
+            (FastH3Pipeline, FastH3PipelineConfig),
+            (FastH3Pipeline, FastH3OmniPipelineConfig),
+            (PikaH3FlexPipeline, PikaH3FlexPipelineConfig),
+            (PiH3Pipeline, PiH3PipelineConfig),
+            (VDNH3Pipeline, VDNH3PipelineConfig),
+            (MiniMaxH3ImagePipeline, MiniMaxH3ImagePipelineConfig),
+        )
+        variants = (None, "", "fl2va", "Ref2VA", "hybrid", "fl2va+ref2va")
+        variants += ("2step", "4step_vae", "v2v")
+        with tempfile.TemporaryDirectory() as root:
+            open(os.path.join(root, "model_index.json"), "w").close()
+            for (pipeline, config_cls), variant, subfolder, path in itertools.product(
+                pairs, variants, (None, "custom"), ("MiniMaxAI/MiniMax-H3", root)
+            ):
+                args = SimpleNamespace(
+                    model_variant=variant, model_subfolder=subfolder, model_path=path
+                )
+                try:
+                    expected = pipeline.resolve_model_subfolder(args, path)
+                except ValueError:
+                    expected = subfolder
+                with self.subTest(
+                    pipeline=pipeline.__name__, variant=variant, subfolder=subfolder
+                ):
+                    self.assertEqual(config_cls().checkpoint_subfolder(args), expected)
 
     def test_modelscope_id_resolves_to_the_huggingface_config(self):
         expected = _get_config_info("MiniMaxAI/MiniMax-H3")
